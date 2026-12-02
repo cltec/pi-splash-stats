@@ -1,8 +1,6 @@
 # Pi Splash Stats
 
-A Pi extension that shows live inference statistics for OpenAI-compatible [**Splash**](https://github.com/incoai/splash) servers in the
-interactive terminal UI: a **cache-aware prefill progress bar** while the prompt is being processed,
-and a **live estimated generation count and speed** while the model streams its answer.
+A Pi extension that shows live inference statistics for OpenAI-compatible [**Splash**](https://github.com/incoai/splash) servers in the interactive terminal UI: a **cache-aware prefill progress bar** while the prompt is being processed, and a **live estimated generation count and speed** while the model streams its answer.
 
 [![CI](https://github.com/cltec/pi-splash-stats/actions/workflows/ci.yml/badge.svg)](https://github.com/cltec/pi-splash-stats/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/%40cltec%2Fpi-splash-stats)](https://www.npmjs.com/package/@cltec/pi-splash-stats) [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -10,41 +8,33 @@ It is a passive observer. It enriches and watches the inference traffic Pi alrea
 verified Splash backend, then renders two transient status lines in the TUI. It changes no prompts,
 no tools, and no responses, and it stays completely silent in every non-interactive mode.
 
-This extension is inspired by [pi-llama-cpp-stats](https://www.npmjs.com/package/pi-llama-cpp-stats).
-
+During Prefill:
 ```
  ── ⠸ Prefilling... ██████████░░░░░░░░░░  50% · 2s · 20.0 tok/s ─────────────────────
-  Working... 2s · 45.6 tok/s · ≈123 tok
+
 ```
+During Decode:
+```
+ ── ⠸ Working... 2s · 45.6 tok/s · ≈123 tok ─────────────────────────────────────────
+```
+
+This extension is inspired by [pi-llama-cpp-stats](https://www.npmjs.com/package/pi-llama-cpp-stats).
 
 ## What you get
 
 - **Cache-aware prefill progress.** A 20-cell bar with percentage, elapsed time, and uncached
   throughput (`Prefilling... ████░░░░ NN% · 2s · 20.0 tok/s`). Cached tokens are not re-counted, so
   the bar reflects the work actually being done.
-- **Live generation count, rate, and elapsed time.** While the answer streams, `Working... 2s · 45.6 tok/s · ≈123 tok` shows the request-local generation time (from the first output chunk), an estimated count marked `≈` until an exact final count replaces it, and an estimated rate. The cumulative rate excludes time-to-first-output and the first output batch, appears only after a later batch and at least 500 ms, and includes pauses between stream observations. It uses estimated tokens, not backend timing; burst delivery and tokenization affect accuracy. When the rate is unavailable (very short responses or a zero-rate response) it is omitted, and narrow terminals drop the rate first and then the elapsed time, keeping the count (above-editor widget surface; the chat working message renders the full line). Final counts and native Splash throughput take precedence independently; unavailable final rates are omitted.
+- **Live generation count, rate, and elapsed time.** While the answer streams, `Working... 2s · 45.6 tok/s · ≈123 tok` shows the request-local generation time (from the first output chunk), an estimated count marked `≈` until an exact final count replaces it, and an estimated rate. The cumulative rate excludes time-to-first-output and the first output batch, appears only after a later batch. It uses estimated tokens, not backend timing; burst delivery and tokenization affect accuracy. Final counts and native Splash throughput take precedence independently; unavailable final rates are omitted.
 - **TUI only.** The statistics appear only in the interactive terminal UI. RPC, print, and JSON
   modes produce no statistics messages, no terminal output, no notifications, and no transcript
-  entries (SPECIFICATION.md §8.4, AC-13).
+  entries. 
 - **Identity-verified.** It only observes and enriches requests to a Splash backend it has verified
   through the Splash discovery protocol. Requests to any other provider pass through untouched.
 - **Bounded and safe.** Updates are coalesced to at most 10 per second (phase changes and cleanup
   render immediately). If the UI API throws, the display is disabled without failing the request.
   If a stream is cut off abruptly, the display is cleared without an unhandled rejection. If
   discovery fails, the original request is sent unchanged.
-
-## Requirements and compatibility
-
-| Requirement | Detail |
-| --- | --- |
-| Node.js | 22.18 or newer. CI runs Node 22 and 24 on Linux with the same commands; local verification here uses Node 22. |
-| Pi | 1.6.0 baseline for the e2e checks, pinned in `scripts/quality.json`. |
-| Platform | Linux is tested in CI. Other operating systems are not currently verified. |
-| Dependencies | None. `npm install` is not required. E2E additionally needs a Pi binary and a system `tar`. |
-| Network | `npm test` and `npm run check` are offline. At runtime the extension makes a single bounded, cached discovery request to the Splash backend to verify provider identity; it makes no other network calls. |
-
-Nothing is built. Pi loads the TypeScript directly, and the tests rely on Node's TypeScript
-stripping. There is no lint, typecheck, or build step; stripping does not typecheck.
 
 ## Install
 
@@ -64,13 +54,19 @@ For one run without changing Pi settings, use `pi -e /path/to/pi-splash-stats`.
 The manifest sets `"private": false`, but publication still requires the explicit repository
 gate. The `npm:` form requires a published version; see [docs/RELEASING.md](docs/RELEASING.md).
 
+## Requirements and compatibility
+
+| Requirement | Detail |
+| --- | --- |
+| Node.js | 22.18 or newer |
+| Pi | Tested against 1.6.0 and above |
+
+
 ## Usage
 
 Install the extension and use Pi as usual. The statistics appear automatically while a chat to a
 **verified Splash backend** is in flight — no configuration, flags, commands, or launcher handshake.
-Activation depends only on the backend serving the current request, never on how Pi was launched
-(SPECIFICATION.md §2, Decision D1, AC-02/AC-15). The statistics are transient: they clear when the
-response completes or is aborted.
+Activation depends only on the backend serving the current request, never on how Pi was launched.
 
 Two launch workflows both work and produce equivalent statistics for the same Splash-served model:
 
@@ -149,12 +145,8 @@ request a release. Automation verifies that exact commit with offline Node 22/24
 pinned-Pi e2e before creating or verifying its matching `vX.Y.Z` tag and explicitly dispatching
 `Release`. Unchanged versions do nothing; invalid or decreased versions and conflicting tags
 are rejected. Tags are never moved. There is no automatic merging.
-The manifest already sets `"private": false`; npm publication and GitHub Releases still require
-`ENABLE_NPM_PUBLISH` to be exactly `true`. Disabled means neither is created. Release-intent
-runs are serialized, but GitHub concurrency is not a durable queue: merge one release bump
-at a time and confirm its handoff. Retry the original run if dispatch fails after tagging.
 
-When enabled, the workflow runs source smoke, packs the final `release/package.tgz`, re-runs e2e with
+The CI workflow runs source smoke, packs the final `release/package.tgz`, re-runs e2e with
 `PACKAGE_ARCHIVE` pointed at that archive, uploads the checked artifact, and publishes those same
 bytes. E2E and offline steps may create temporary packs; only the final release tarball is preserved
 and published. Setup, OIDC trusted publishing, and the maintainer procedure live in
@@ -169,9 +161,7 @@ issue.
 
 ## Support
 
-- Open an issue at https://github.com/cltec/pi-splash-stats/issues for reproducible bugs and
-  documentation gaps.
-- Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
+Open an issue at https://github.com/cltec/pi-splash-stats/issues for reproducible bugs and documentation gaps.
 
 ## Documentation
 
