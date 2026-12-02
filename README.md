@@ -4,11 +4,7 @@ A Pi extension that shows live inference statistics for OpenAI-compatible [**Spl
 interactive terminal UI: a **cache-aware prefill progress bar** while the prompt is being processed,
 and a **live estimated generation count and speed** while the model streams its answer.
 
-[![CI](https://github.com/cltec/pi-splash-stats/actions/workflows/ci.yml/badge.svg)](https://github.com/cltec/pi-splash-stats/actions/workflows/ci.yml)
-
-[![npm](https://img.shields.io/npm/v/%40cltec%2Fpi-splash-stats)](https://www.npmjs.com/package/@cltec/pi-splash-stats)
-
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/cltec/pi-splash-stats/actions/workflows/ci.yml/badge.svg)](https://github.com/cltec/pi-splash-stats/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/%40cltec%2Fpi-splash-stats)](https://www.npmjs.com/package/@cltec/pi-splash-stats) [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 It is a passive observer. It enriches and watches the inference traffic Pi already sends to a
 verified Splash backend, then renders two transient status lines in the TUI. It changes no prompts,
