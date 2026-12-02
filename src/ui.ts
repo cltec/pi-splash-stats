@@ -3,13 +3,14 @@
  * 10.3).
  *
  * The extension only touches its namespaced widget `pi-splash-stats` and
- * restores the working message only when it actually overrode it. Chat prefill
- * uses the working message; compaction/branch-summary prefill uses the
- * above-editor widget so Pi's own spinner (which occupies the working message)
- * is left untouched. Identical lines are not re-rendered; same-phase updates
- * coalesce to at most 10 per second while phase changes and cleanup render
- * immediately. UI API failures disable the affected display without affecting
- * inference.
+ * restores the working message only when it actually overrode it. Chat
+ * prefill AND generation use the working message (the generation line takes
+ * over Pi's static working line in place); compaction/branch-summary phases
+ * use the above-editor widget so Pi's own spinner (which occupies the working
+ * message) is left untouched. Identical lines are not re-rendered; same-phase
+ * updates coalesce to at most 10 per second while phase changes and cleanup
+ * render immediately. UI API failures disable the affected display without
+ * affecting inference.
  */
 
 export const WIDGET_KEY = "pi-splash-stats";
@@ -80,25 +81,31 @@ export class UiController {
   }
 
   /**
-   * Show/replace the generation widget line. The prefill→generation phase
+   * Show/replace the generation line. The prefill→generation phase
    * transition renders immediately; later same-phase updates coalesce within
-   * the 100 ms bound (SPEC 10.3). For chat the transition also restores the
-   * working message; for summaries it is a no-op (we never owned it).
+   * the 100 ms bound (SPEC 10.3). `target` selects the surface: the working
+   * message for chat (the line takes over Pi's static working line in place,
+   * like chat prefill — SPEC 8.1) or the above-editor widget for summaries
+   * (Pi's own spinner occupies the working message there). Chat keeps
+   * working-message ownership across the transition; the widget surface
+   * restores the working message instead.
    */
-  showGeneration(line: string | null, renderAtWidth?: (width: number) => string): void {
+  showGeneration(line: string | null, renderAtWidth?: (width: number) => string, target: "widget" | "working" = "widget"): void {
     if (this.disposed) return;
     if (line === null) {
       this.clearAll();
       return;
     }
-    if (this.widgetDisabled || line === this.lastWidget) return;
+    const disabled = target === "working" ? this.workingDisabled : this.widgetDisabled;
+    const lastLine = target === "working" ? this.lastWorking : this.lastWidget;
+    if (disabled || line === lastLine) return;
     const transition = this.phase !== "generation";
     if (transition) {
       this.flushTimer();
-      this.restoreWorkingMessage();
+      if (target !== "working") this.restoreWorkingMessage();
     }
     this.phase = "generation";
-    this.schedule({ phase: "generation", line, target: "widget", renderAtWidth }, transition);
+    this.schedule({ phase: "generation", line, target, renderAtWidth }, transition);
   }
 
   /** Clear only this extension's owned UI (SPEC 8.3). */

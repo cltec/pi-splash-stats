@@ -93,15 +93,30 @@ export interface GenerationDisplay {
   /** True once an exact final count replaced the estimate. */
   exact: boolean;
   rate: number | null;
-  rateExact?: boolean;
+  /** Elapsed generation time in ms, or null when unknown. */
+  elapsedMs: number | null;
 }
 
-/** One transient generation line; estimates are marked with `≈`. */
+/**
+ * One transient generation line: elapsed time, rate, and count, in that
+ * order, with estimates marked with `≈`. Narrow widths drop the rate first,
+ * then the elapsed time; the count always survives.
+ */
 export function generationLine(display: GenerationDisplay, width: number = Number.MAX_SAFE_INTEGER): string {
+  const elapsed = formatEta(display.elapsedMs);
   const rate = formatRate(display.rate);
-  const count = display.exact ? formatCount(display.count) : "≈" + formatCount(display.count);
-  let line = "Generating... " + count + " tok";
-  if (rate) line += display.rateExact === false ? " (≈" + rate + ")" : " · " + rate;
-  if (line.length > width && rate) line = "Generating... " + count + " tok";
+  const count = (display.exact ? "" : "≈") + formatCount(display.count) + " tok";
+  const build = (withElapsed: boolean, withRate: boolean): string => {
+    const segments: string[] = [];
+    if (withElapsed && elapsed) segments.push(elapsed);
+    if (withRate && rate) segments.push(rate);
+    segments.push(count);
+    return "Working... " + segments.join(" · ");
+  };
+  let line = build(true, true);
+  if (line.length > width) {
+    line = build(true, false);
+    if (line.length > width) line = build(false, false);
+  }
   return line;
 }

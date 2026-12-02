@@ -59,6 +59,42 @@ test("generation phase coalesces same-phase updates after the immediate transiti
   controller.dispose();
 });
 
+test("chat generation takes over the working message in place (no restore, no widget)", async () => {
+  const { adapter, calls } = makeUi();
+  const controller = new UiController(adapter);
+  controller.showPrefill("Prefilling... 50%");
+  await sleep(COALESCE_MS + 30);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "working");
+  // Prefill->generation transition renders immediately and keeps ownership.
+  controller.showGeneration("Working... 0s · ≈2 tok", undefined, "working");
+  assert.deepEqual(calls[1], { method: "working", args: ["Working... 0s · ≈2 tok"] });
+  assert.equal(calls.filter((c) => c.method === "widget").length, 0, "no widget owned for chat");
+  // Same-phase updates coalesce into the working message.
+  controller.showGeneration("Working... 1s · ≈2 tok", undefined, "working");
+  controller.showGeneration("Working... 2s · ≈3 tok", undefined, "working");
+  assert.equal(calls.length, 2);
+  await sleep(COALESCE_MS + 30);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2], { method: "working", args: ["Working... 2s · ≈3 tok"] });
+  // Identical lines are deduplicated.
+  controller.showGeneration("Working... 2s · ≈3 tok", undefined, "working");
+  await sleep(COALESCE_MS + 30);
+  assert.equal(calls.length, 3);
+  // Cleanup restores the static working message.
+  controller.clearAll();
+  assert.deepEqual(calls[calls.length - 1], { method: "working", args: [undefined] });
+  controller.dispose();
+});
+
+test("chat generation from the idle phase renders immediately through the working message", async () => {
+  const { adapter, calls } = makeUi();
+  const controller = new UiController(adapter);
+  controller.showGeneration("Working... 0s · ≈2 tok", undefined, "working");
+  assert.deepEqual(calls, [{ method: "working", args: ["Working... 0s · ≈2 tok"] }]);
+  controller.dispose();
+});
+
 test("phase change restores the working message immediately and renders the widget immediately", async () => {
   const { adapter, calls } = makeUi();
   const controller = new UiController(adapter);

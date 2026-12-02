@@ -157,7 +157,7 @@ test("compaction journey: summary stats render in the above-editor widget, worki
     // Prefill + generation rendered in the WIDGET (SPEC 8.1).
     const lines = widgetLines(uiCalls);
     assert.ok(lines.some((l) => l?.includes("Prefilling") && l.includes("50%")), JSON.stringify(lines));
-    assert.ok(lines.some((l) => l?.includes("Generating")), JSON.stringify(lines));
+    assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
     // The widget is cleared once the summary finalizes.
     assert.equal(lines[lines.length - 1], undefined, "widget cleared after the final chunk");
     // Pi's compaction spinner owns the working message; we never touched it.
@@ -194,7 +194,7 @@ test("branch summary journey: /tree summary renders in the widget", async () => 
 
     const lines = widgetLines(uiCalls);
     assert.ok(lines.some((l) => l?.includes("Prefilling")), JSON.stringify(lines));
-    assert.ok(lines.some((l) => l?.includes("Generating")), JSON.stringify(lines));
+    assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
     assert.ok(!uiCalls.some((c) => c[0] === "working"), "working message untouched for a branch summary");
 
     await pi.emit("session_tree", { newLeafId: "leaf-2", oldLeafId: "leaf-1" }, ctx);

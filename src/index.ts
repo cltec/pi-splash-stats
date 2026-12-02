@@ -129,15 +129,21 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
 
   /**
    * Shared frame processing for chat (provider hook) and summary (fetch
-   * observer) streams (SPEC 7). `widgetPrefill` selects the prefill surface:
-   * the working message for chat, the above-editor widget for summaries
+   * observer) streams (SPEC 7). `widgetSurface` selects the surface for both
+   * prefill and generation: the working message for chat (the generation line
+   * takes over Pi's static working line in the prompt bar), the above-editor
+   * widget for summaries (Pi's own spinner occupies the working message there)
    * (SPEC 8.1). Returns true when the request's final data arrived.
    */
-  const renderProgressFrame = (request: RequestState, data: Record<string, unknown>, widgetPrefill: boolean): boolean => {
+  const renderProgressFrame = (request: RequestState, data: Record<string, unknown>, widgetSurface: boolean): boolean => {
     const ui = state.ui;
     if (!ui) return false;
     const nowMs = now();
-    const showPrefill = (line: string | null): void => (widgetPrefill ? ui.showPrefillWidget(line) : ui.showPrefill(line));
+    const showPrefill = (line: string | null): void => (widgetSurface ? ui.showPrefillWidget(line) : ui.showPrefill(line));
+    const showGeneration = (line: string, renderAtWidth?: (width: number) => string): void => {
+      if (widgetSurface) ui.showGeneration(line, renderAtWidth);
+      else ui.showGeneration(line, undefined, "working");
+    };
 
     if (data.prompt_progress !== undefined) {
       const sample = validateProgress(data.prompt_progress);
@@ -152,6 +158,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
 
     if (isOutputChunk(data)) {
       applyOutputChunk(request.generation, data, nowMs);
+      if (request.generationStartMs === null) request.generationStartMs = nowMs;
       request.generationStarted = true;
     }
 
@@ -171,15 +178,15 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
       // Final exact counts/rates may appear on the active line before cleanup.
       if (request.generationStarted) {
         const gen = request.generation;
-        const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: gen.genRate };
-        ui.showGeneration(generationLine(display), width => generationLine(display, width));
+        const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: gen.genRate, elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
+        showGeneration(generationLine(display), width => generationLine(display, width));
       }
       return true;
     }
     if (request.generationStarted) {
       const gen = request.generation;
-      const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: estimateGenerationRate(gen, nowMs), rateExact: false };
-      ui.showGeneration(generationLine(display), width => generationLine(display, width));
+      const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: estimateGenerationRate(gen, nowMs), elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
+      showGeneration(generationLine(display), width => generationLine(display, width));
     }
     return false;
   };

@@ -87,11 +87,14 @@ test("prefill line: narrow width drops ETA first, then shortens the bar", () => 
 });
 
 test("generation line: approximate with ≈, exact without, rate segment optional", () => {
-  assert.equal(generationLine({ count: 6, exact: false, rate: null }), "Generating... ≈6 tok");
-  assert.equal(generationLine({ count: 1200, exact: false, rate: null }), "Generating... ≈1.2k tok");
-  assert.equal(generationLine({ count: 7, exact: true, rate: 82.4 }), "Generating... 7 tok · 82.4 tok/s");
-  assert.equal(generationLine({ count: 7, exact: true, rate: 0 }), "Generating... 7 tok");
-  const narrow = generationLine({ count: 12345, exact: true, rate: 82.4 }, 21);
+  assert.equal(generationLine({ count: 2, exact: false, rate: null, elapsedMs: 1000 }), "Working... 1s · ≈2 tok");
+  assert.equal(generationLine({ count: 1200, exact: false, rate: null, elapsedMs: 1000 }), "Working... 1s · ≈1.2k tok");
+  assert.equal(generationLine({ count: 7, exact: true, rate: 82.4, elapsedMs: 3000 }), "Working... 3s · 82.4 tok/s · 7 tok");
+  assert.equal(generationLine({ count: 7, exact: true, rate: 0, elapsedMs: 3000 }), "Working... 3s · 7 tok");
+  assert.equal(generationLine({ count: 123, exact: false, rate: 20, elapsedMs: 2000 }), "Working... 2s · 20.0 tok/s · ≈123 tok");
+  assert.equal(generationLine({ count: 123, exact: false, rate: 20, elapsedMs: null }), "Working... 20.0 tok/s · ≈123 tok");
+  assert.equal(generationLine({ count: 123, exact: false, rate: 20, elapsedMs: 2000 }, 25), "Working... 2s · ≈123 tok");
+  const narrow = generationLine({ count: 12345, exact: true, rate: 82.4, elapsedMs: null }, 21);
   assert.ok(narrow.length <= 21);
   assert.ok(narrow.includes("12k"));
 });
@@ -100,8 +103,8 @@ test("no line ever contains NaN, Infinity, or a bare placeholder", () => {
   const lines = [
     prefillLine({ percent: 50, rate: Number.NaN, etaMs: Number.POSITIVE_INFINITY }),
     prefillLine({ percent: Number.NaN, rate: null, etaMs: null }),
-    generationLine({ count: Number.NaN, exact: false, rate: Number.NaN }),
-    generationLine({ count: 5, exact: true, rate: null }),
+    generationLine({ count: Number.NaN, exact: false, rate: Number.NaN, elapsedMs: null }),
+    generationLine({ count: 5, exact: true, rate: null, elapsedMs: null }),
   ];
   for (const line of lines) {
     assert.ok(!/NaN|Infinity|undefined/.test(line), line);
