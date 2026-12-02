@@ -289,6 +289,8 @@ export interface RequestState {
   prefillSnap: PrefillSnapshot | null;
   generation: GenerationState;
   generationStarted: boolean;
+  /** Clock ms when the first output chunk arrived; null until then. */
+  generationStartMs: number | null;
   finalized: boolean;
 }
 
@@ -314,6 +316,7 @@ export function createRequestState(
     prefillSnap: null,
     generation: createGenerationState(),
     generationStarted: false,
+    generationStartMs: null,
     finalized: false,
   };
 }

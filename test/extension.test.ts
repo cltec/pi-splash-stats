@@ -117,7 +117,7 @@ test("live rate uses request-local monotonic output clock and final rates stay a
       assert.match(liveWidget.render(120)[0], /tok\/s/);
       assert.doesNotMatch(liveWidget.render(22)[0], /tok\/s/);
       await pi.emit("provider_stream_event", { ...stream, data: { choices: [{ finish_reason: "stop" }], usage: { completion_tokens: 7 }, timings: { predicted_per_second: 12 } } }, ctx);
-      assert.match(JSON.stringify(uiCalls), /7 tok.*12\.0 tok\/s/);
+      assert.match(JSON.stringify(uiCalls), /12\.0 tok\/s.*7 tok/);
       const finalWidget = widgets.at(-1)!;
       assert.match(finalWidget.render(120)[0], /12\.0 tok\/s/);
       assert.doesNotMatch(finalWidget.render(22)[0], /tok\/s/);
@@ -217,7 +217,8 @@ test("TUI journey: discovery, enrichment, prefill working message, generation wi
     await pi.emit("provider_stream_event", { ...stream, data: { choices: [{ delta: { content: "Verification " } }] } }, ctx);
     const tail = uiCalls.slice(before);
     assert.deepEqual(tail[0], ["working", undefined]);
-    assert.deepEqual(tail[1], ["widget", "pi-splash-stats", ["Generating... ≈2 tok"]]);
+    const genLine = tail[1]?.[2]?.[0] ?? "";
+    assert.ok(genLine.startsWith("Working...") && genLine.includes("0s") && genLine.includes("≈2 tok"), genLine);
 
     // Final chunk: exact count, then cleanup.
     const beforeFinal = uiCalls.length;

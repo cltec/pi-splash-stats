@@ -152,6 +152,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
 
     if (isOutputChunk(data)) {
       applyOutputChunk(request.generation, data, nowMs);
+      if (request.generationStartMs === null) request.generationStartMs = nowMs;
       request.generationStarted = true;
     }
 
@@ -171,14 +172,14 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
       // Final exact counts/rates may appear on the active line before cleanup.
       if (request.generationStarted) {
         const gen = request.generation;
-        const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: gen.genRate };
+        const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: gen.genRate, elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
         ui.showGeneration(generationLine(display), width => generationLine(display, width));
       }
       return true;
     }
     if (request.generationStarted) {
       const gen = request.generation;
-      const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: estimateGenerationRate(gen, nowMs), rateExact: false };
+      const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: estimateGenerationRate(gen, nowMs), rateExact: false, elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
       ui.showGeneration(generationLine(display), width => generationLine(display, width));
     }
     return false;
