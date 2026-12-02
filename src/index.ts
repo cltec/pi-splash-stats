@@ -179,7 +179,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
     }
     if (request.generationStarted) {
       const gen = request.generation;
-      const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: estimateGenerationRate(gen, nowMs), rateExact: false, elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
+      const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: estimateGenerationRate(gen, nowMs), elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
       ui.showGeneration(generationLine(display), width => generationLine(display, width));
     }
     return false;

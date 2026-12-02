@@ -93,7 +93,6 @@ export interface GenerationDisplay {
   /** True once an exact final count replaced the estimate. */
   exact: boolean;
   rate: number | null;
-  rateExact?: boolean;
   /** Elapsed generation time in ms, or null when unknown. */
   elapsedMs: number | null;
 }

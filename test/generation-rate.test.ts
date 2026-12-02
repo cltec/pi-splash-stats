@@ -36,8 +36,8 @@ test("rate omits nonpositive deltas and invalid initial clock; authoritative fie
 });
 
 test("count and rate approximation markers are independent, with count-only width fallback", () => {
-  assert.equal(generationLine({ count: 7, exact: false, rate: 10, rateExact: false, elapsedMs: 500 }), "Working... 1s · 10.0 tok/s · ≈7 tok");
-  assert.equal(generationLine({ count: 7, exact: true, rate: 10, rateExact: false, elapsedMs: 500 }), "Working... 1s · 10.0 tok/s · 7 tok");
-  assert.equal(generationLine({ count: 7, exact: false, rate: 10, rateExact: true, elapsedMs: 500 }), "Working... 1s · 10.0 tok/s · ≈7 tok");
-  assert.equal(generationLine({ count: 7, exact: false, rate: 10, rateExact: false, elapsedMs: 500 }, 25), "Working... 1s · ≈7 tok");
+  assert.equal(generationLine({ count: 7, exact: false, rate: 10, elapsedMs: 500 }), "Working... 1s · 10.0 tok/s · ≈7 tok");
+  assert.equal(generationLine({ count: 7, exact: true, rate: 10, elapsedMs: 500 }), "Working... 1s · 10.0 tok/s · 7 tok");
+  assert.equal(generationLine({ count: 7, exact: false, rate: 10, elapsedMs: 500 }), "Working... 1s · 10.0 tok/s · ≈7 tok");
+  assert.equal(generationLine({ count: 7, exact: false, rate: 10, elapsedMs: 500 }, 25), "Working... 1s · ≈7 tok");
 });
