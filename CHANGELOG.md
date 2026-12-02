@@ -5,6 +5,10 @@ This repository follows [Keep a Changelog](https://keepachangelog.com/) for entr
 
 ## [Unreleased]
 
+### Changed
+
+- The transient generation line now reads `Working... <elapsed> · <rate> · <count>` (e.g. `Working... 2s · 45.6 tok/s · ≈123 tok`), matching the prefill line's segment rhythm. Elapsed is request-local generation time running from the first output chunk to the current frame. The count is marked `≈` until an exact final count replaces it. The estimated rate is omitted when unavailable and is dropped first on narrow terminals, keeping the elapsed time and the count.
+
 ### Added
 
 - README badges for CI pipeline status, npm version, and license.
