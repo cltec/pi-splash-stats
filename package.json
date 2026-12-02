@@ -1,12 +1,20 @@
 {
   "name": "@cltec/pi-splash-stats",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": false,
   "description": "Pi extension that displays live inference statistics for OpenAI-compatible Splash servers.",
   "type": "module",
   "main": "./src/index.ts",
-  "keywords": ["pi-package", "pi", "extension"],
-  "pi": { "extensions": ["./src/index.ts"] },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "extension"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
   "files": [
     "src",
     "!src/**/AGENTS.md",
@@ -24,10 +32,19 @@
     "check": "npm test && npm run check:package",
     "test:e2e": "node e2e/smoke.ts"
   },
-  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" },
-  "engines": { "node": ">=22.18.0" },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "license": "Apache-2.0",
-  "repository": { "type": "git", "url": "git+https://github.com/cltec/pi-splash-stats.git" },
-  "bugs": { "url": "https://github.com/cltec/pi-splash-stats/issues" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cltec/pi-splash-stats.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cltec/pi-splash-stats/issues"
+  },
   "homepage": "https://github.com/cltec/pi-splash-stats#readme"
 }
