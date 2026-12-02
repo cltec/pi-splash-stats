@@ -5,6 +5,10 @@ This repository follows [Keep a Changelog](https://keepachangelog.com/) for entr
 
 ## [Unreleased]
 
+### Added
+
+- README badges for CI pipeline status, npm version, and license.
+
 ## [0.2.1]
 
 ### Changed
