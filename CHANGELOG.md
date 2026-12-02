@@ -5,9 +5,16 @@ This repository follows [Keep a Changelog](https://keepachangelog.com/) for entr
 
 ## [Unreleased]
 
+## [0.3.1]
+
 ### Added
 
 - Opt-in Docker runner for the E2E smoke suite, with an exact Pi version override and no host Pi or Node.js requirement.
+
+### Changed
+
+- Clarified the README's terminal examples, compatibility, and release guidance.
+- Simplified generation rendering internals without changing the displayed output.
 
 ## [0.3.0]
 
