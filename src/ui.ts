@@ -32,7 +32,7 @@ interface PendingRender {
   phase: "prefill" | "generation";
   line: string;
   renderAtWidth?: (width: number) => string;
-  /** "working" = chat prefill (working message); "widget" = summary prefill + generation. */
+  /** "working" = chat prefill + generation (working message); "widget" = summary prefill + generation. */
   target: "working" | "widget";
 }
 
@@ -40,7 +40,7 @@ export class UiController {
   private readonly ui: UiAdapter;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pending: PendingRender | null = null;
-  private lastWorking: string | null = null; // chat prefill (working message)
+  private lastWorking: string | null = null; // chat prefill + generation (working message)
   private lastWidget: string | null = null; // summary prefill + generation (widget)
   private ownsWorkingMessage = false;
   private phase: "prefill" | "generation" | "none" = "none";

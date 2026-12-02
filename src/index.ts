@@ -20,7 +20,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { DiscoveryCache, type AuthContext } from "./discovery.ts";
-import { generationLine, prefillLine } from "./format.ts";
+import { generationLine, prefillLine, type GenerationDisplay } from "./format.ts";
 import { normalizeEndpoint, type CandidateModel } from "./identity.ts";
 import {
   applyOutputChunk,
@@ -140,9 +140,13 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
     if (!ui) return false;
     const nowMs = now();
     const showPrefill = (line: string | null): void => (widgetSurface ? ui.showPrefillWidget(line) : ui.showPrefill(line));
-    const showGeneration = (line: string, renderAtWidth?: (width: number) => string): void => {
-      if (widgetSurface) ui.showGeneration(line, renderAtWidth);
-      else ui.showGeneration(line, undefined, "working");
+    // Chat renders the full line in Pi's working message — Pi does not reformat
+    // working-message content for terminal width — so no width callback is
+    // threaded. Summaries render through the above-editor widget, which
+    // re-formats for every supplied width (SPEC 8.1).
+    const showGeneration = (display: GenerationDisplay): void => {
+      if (widgetSurface) ui.showGeneration(generationLine(display), width => generationLine(display, width));
+      else ui.showGeneration(generationLine(display), undefined, "working");
     };
 
     if (data.prompt_progress !== undefined) {
@@ -179,14 +183,14 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
       if (request.generationStarted) {
         const gen = request.generation;
         const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: gen.genRate, elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
-        showGeneration(generationLine(display), width => generationLine(display, width));
+        showGeneration(display);
       }
       return true;
     }
     if (request.generationStarted) {
       const gen = request.generation;
       const display = { count: estimateTokens(gen), exact: gen.exact !== null, rate: estimateGenerationRate(gen, nowMs), elapsedMs: request.generationStartMs === null ? null : nowMs - request.generationStartMs };
-      showGeneration(generationLine(display), width => generationLine(display, width));
+      showGeneration(display);
     }
     return false;
   };
