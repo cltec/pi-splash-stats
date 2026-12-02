@@ -48,7 +48,7 @@ Splash's `install/clients.py` currently:
 
 The reference extension does not display a normal-chat generation-speed dashboard. It restores Pi's working message after chat prefill and displays generated-token counts specifically during summarization.
 
-This specification preserves its prefill layout and summary-widget behavior, and explicitly extends generation feedback to normal Splash chat. Estimated generation counts are visibly marked as approximate. These are intentional adaptations to the request for both prompt-processing and generation statistics, not claims of exact feature parity.
+This specification preserves its prefill layout and summary-widget behavior, and explicitly extends generation feedback to normal Splash chat — in chat it uses the same working-message surface as prefill, replacing Pi's static working line in the prompt bar. Estimated generation counts are visibly marked as approximate. These are intentional adaptations to the request for both prompt-processing and generation statistics, not claims of exact feature parity.
 
 ## 3. Activation contract
 
@@ -251,7 +251,7 @@ Replace the estimate with `usage.completion_tokens` when available; otherwise us
 
 Splash's inspected stream does not expose an exact cumulative token count on every output chunk. The extension MUST NOT label chunk counts or character-based rates as exact generation throughput.
 
-- Show a live generation line in the form `Working... <elapsed> · <rate> · <count>`, in the same segment rhythm as the prefill line. Elapsed is request-local generation time, running from the first output chunk to the current frame. The count keeps the `≈` marker while estimated and renders plain once an exact final count replaces it. Missing segments drop with their separators; narrow widths drop the rate first, then the elapsed time, keeping the count. Positive rates use one decimal place and are omitted when unavailable.
+- Show a live generation line in the form `Working... <elapsed> · <rate> · <count>`, in the same segment rhythm as the prefill line. Elapsed is request-local generation time, running from the first output chunk to the current frame. The count keeps the `≈` marker while estimated and renders plain once an exact final count replaces it. Missing segments drop with their separators; narrow widths drop the rate first, then the elapsed time, keeping the count (above-editor widget surface; chat renders the full line in the working message). Positive rates use one decimal place and are omitted when unavailable.
 - Estimate per request using a monotonic clock. The first nonempty output batch establishes both the time and estimated-token baseline; exclude time-to-first-output and that entire batch from the rate. Use `(current estimated tokens - baseline estimated tokens) / elapsed seconds` after at least 500 ms and a later nonempty output batch. Use the §7.4 estimator for text, reasoning, and tool-argument fragments, not one token per chunk.
 - Use the cumulative window since that baseline, without additional smoothing; pauses between observations are included. Recompute on stream observations, not an idle timer. Very short responses, nonpositive deltas, invalid clocks, or nonfinite rates remain count-only. Character-based tokenization and burst delivery make this indicative, not a backend measurement.
 - The count carries the `≈` marker while estimated; the rate carries no marker (it is approximate by batch semantics). Valid final counts replace estimated counts; valid authoritative rates replace estimated rates. At finalization, do not fall back to the live estimated rate when authoritative throughput is unavailable.
@@ -268,11 +268,11 @@ Use Pi's UI API, not direct terminal writes or replacement of the entire footer.
 
 | Phase | Prefill display | Generation display |
 | --- | --- | --- |
-| Normal chat / tool-follow-up | `ctx.ui.setWorkingMessage(...)` | Above-editor widget keyed `pi-splash-stats`. |
+| Normal chat / tool-follow-up | `ctx.ui.setWorkingMessage(...)` | Same working message — the generation line replaces the prefill line in the prompt bar (and Pi's static working line). |
 | Manual/automatic/recovery compaction | Above-editor widget keyed `pi-splash-stats`; leave Pi's compaction spinner intact | Same widget switches to generation count. |
 | `/tree` summary | Above-editor widget; leave Pi's summary spinner intact | Same widget switches to generation count. |
 
-The normal-chat generation widget is the intentional extension beyond reference behavior. It ensures generation feedback remains visible after Pi stops showing its working loader.
+Chat prefill and generation share the working-message surface: the transient stats line replaces Pi's own static working line in the prompt bar, keeping one coherent line across the request. Summarization phases keep Pi's own spinner intact in the working message and render the stats in the above-editor widget.
 
 No extension badge, footer entry, notification, blank widget, or reserved line is shown while idle or using a non-Splash model.
 

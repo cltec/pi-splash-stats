@@ -95,7 +95,7 @@ test("live rate uses request-local monotonic output clock and final rates stay a
   const original = globalThis.fetch;
   globalThis.fetch = modelsFetch(MODELS_OK).impl as typeof fetch;
   const pi = makePi();
-  const { ctx, uiCalls, widgets } = makeCtx("tui", SPLASH_MODEL);
+  const { ctx, uiCalls } = makeCtx("tui", SPLASH_MODEL);
   let now = 90000;
   extension(pi.api, () => now);
   try {
@@ -110,19 +110,10 @@ test("live rate uses request-local monotonic output clock and final rates stay a
       await pi.emit("provider_stream_event", { ...stream, data: { choices: [{ delta: { tool_calls: [{ function: { arguments: "xxxxxx" } }] } }] } }, ctx);
       // Finalization flushes the coalesced live update before replacing it.
       await new Promise(resolve => setTimeout(resolve, 110));
-      const liveWidget = widgets.at(-1)!;
-      assert.match(liveWidget.render(120)[0], /tok\/s/);
-      assert.doesNotMatch(liveWidget.render(22)[0], /tok\/s/);
-      liveWidget.invalidate(); // Same component after resize, without another stream event.
-      assert.match(liveWidget.render(120)[0], /tok\/s/);
-      assert.doesNotMatch(liveWidget.render(22)[0], /tok\/s/);
+      const liveLines = uiCalls.filter((c) => c[0] === "working" && c[1] !== undefined).map((c) => c[1] as string);
+      assert.ok(liveLines.some((l) => l.includes("tok/s")), JSON.stringify(liveLines));
       await pi.emit("provider_stream_event", { ...stream, data: { choices: [{ finish_reason: "stop" }], usage: { completion_tokens: 7 }, timings: { predicted_per_second: 12 } } }, ctx);
       assert.match(JSON.stringify(uiCalls), /12\.0 tok\/s.*7 tok/);
-      const finalWidget = widgets.at(-1)!;
-      assert.match(finalWidget.render(120)[0], /12\.0 tok\/s/);
-      assert.doesNotMatch(finalWidget.render(22)[0], /tok\/s/);
-      finalWidget.invalidate();
-      assert.match(finalWidget.render(120)[0], /12\.0 tok\/s/);
       now += 10000;
     }
   } finally {
@@ -212,15 +203,16 @@ test("TUI journey: discovery, enrichment, prefill working message, generation wi
     const working = uiCalls.filter((c) => c[0] === "working").map((c) => c[1]);
     assert.ok(working.some((line) => line?.includes("Prefilling") && line.includes("50%")), JSON.stringify(working));
 
-    // First generation chunk: working message restored, widget appears immediately.
+    // First generation chunk: the generation line takes over the working
+    // message in place (no restore, no separate widget).
     const before = uiCalls.length;
     await pi.emit("provider_stream_event", { ...stream, data: { choices: [{ delta: { content: "Verification " } }] } }, ctx);
     const tail = uiCalls.slice(before);
-    assert.deepEqual(tail[0], ["working", undefined]);
-    const genLine = tail[1]?.[2]?.[0] ?? "";
+    assert.ok(tail.every((c) => c[0] === "working"), JSON.stringify(tail));
+    const genLine = tail[0]?.[1] ?? "";
     assert.ok(genLine.startsWith("Working...") && genLine.includes("0s") && genLine.includes("≈2 tok"), genLine);
 
-    // Final chunk: exact count, then cleanup.
+    // Final chunk: exact count, then cleanup restores the static message.
     const beforeFinal = uiCalls.length;
     await pi.emit(
       "provider_stream_event",
@@ -228,10 +220,9 @@ test("TUI journey: discovery, enrichment, prefill working message, generation wi
       ctx,
     );
     const finalTail = uiCalls.slice(beforeFinal);
-    assert.ok(finalTail.some((c) => c[0] === "widget" && c[2]?.[0]?.includes("7 tok")));
-    assert.deepEqual(finalTail[finalTail.length - 1], ["widget", "pi-splash-stats", undefined]);
-    // Working message was already restored; not touched again after.
-    assert.ok(!uiCalls.slice(beforeFinal).some((c) => c[0] === "working"));
+    assert.ok(finalTail.some((c) => c[0] === "working" && typeof c[1] === "string" && c[1].includes("7 tok")), JSON.stringify(finalTail));
+    assert.deepEqual(finalTail[finalTail.length - 1], ["working", undefined]);
+    assert.ok(!finalTail.some((c) => c[0] === "widget"), JSON.stringify(finalTail));
   } finally {
     globalThis.fetch = realFetch;
   }
