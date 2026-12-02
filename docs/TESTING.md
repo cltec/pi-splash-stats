@@ -22,6 +22,7 @@ Node strips TypeScript types for the tests; it does not typecheck. There is no l
 | Package contents | `npm run check:package` | No | No |
 | Full local check | `npm run check` | No | No |
 | End-to-end | `npm run test:e2e` | Yes | No |
+| End-to-end in Docker | `./e2e/docker.sh` | Yes | Build only, when uncached |
 | One test file | `node --test test/extension.test.ts` | No | No |
 
 `npm run check` is `npm test && npm run check:package`. It does not run e2e. Run e2e when changing extension wiring, the extension contract, package contents, or the Pi baseline.
@@ -109,6 +110,19 @@ PI_BIN=/absolute/path/to/pi npm run test:e2e
 ```
 
 The selected binary's reported version must equal the `scripts/quality.json` baseline. `PI_VERSION` can set the exact stable expected version for a temporary compatibility experiment. Neither variable changes CI's pinned baseline: to adopt a new version, update `scripts/quality.json` and the documentation, then run the checks again.
+
+### Running E2E without host Pi or Node.js
+
+Start Docker with Linux containers enabled, then run `./e2e/docker.sh` from the checkout.
+The image installs the Pi baseline from `scripts/quality.json`. To try another exact stable
+release, run `PI_VERSION=1.7.0 ./e2e/docker.sh` with the desired version. The override does
+not change the baseline or guarantee compatibility.
+
+Docker pulls the Node.js image and installs Pi during an uncached build. The container then
+runs the same smoke suite with networking disabled. It packs the current checkout and exports
+any new sanitized result to `artifacts/e2e-result.json`, even when a smoke check fails. If the
+build or container fails before writing a result, the command fails without replacing a previous
+result. Use the native runner for `PI_BIN`, `PACKAGE_ARCHIVE`, or `E2E_RESULT_PATH` overrides.
 
 ### Isolation
 

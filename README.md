@@ -104,11 +104,21 @@ nothing to remove.
 | Package check | `npm run check:package` | Asserts the `npm pack` contents. |
 | Full local check | `npm run check` | `npm test && npm run check:package`. |
 | End-to-end | `npm run test:e2e` | Real Pi: checkout RPC, headless JSON, packed archive. |
+| End-to-end in Docker | `./e2e/docker.sh` | Same checks; no host Pi or Node.js needed. |
 | One test file | `node --test test/extension.test.ts` | Replace with the file you are changing. |
 
 `npm run check` does not run e2e. Run e2e when changing extension wiring, the command contract,
-package contents, or the Pi baseline. No dependency installation is needed for any command, but
-e2e needs a compatible Pi binary.
+package contents, or the Pi baseline. The native e2e command needs a compatible Pi binary.
+
+If Pi is missing or the wrong version, start Docker and run from the checkout:
+
+```sh
+./e2e/docker.sh                   # Use the Pi baseline in scripts/quality.json
+PI_VERSION=1.7.0 ./e2e/docker.sh   # Request an exact Pi version
+```
+
+The image build needs network access when uncached; the tests run without networking.
+The Docker runner exports the sanitized result to `artifacts/e2e-result.json`.
 
 The e2e runner creates a temporary home, config directory, and working directory and passes only an
 allowlisted environment. It runs Pi offline, makes no provider calls, bounds shutdown, cleans up,
