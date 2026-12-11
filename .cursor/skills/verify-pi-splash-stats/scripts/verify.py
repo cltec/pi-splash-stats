@@ -827,7 +827,8 @@ def main():
             command = [info["pi"], "--offline", *([] if packed else ["--no-extensions"]),
                        "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes",
                        "--no-context-files", "--no-approve", *session_flags, "--no-tools",
-                       "--provider", selected, "--model", MODEL, "--thinking", "off",
+                       "--provider", selected, "--model", MODEL,
+                       "--thinking", os.environ.get("VERIFY_PI_THINKING", "off"),
                        "--tui-mode", "regular"]
             if args.command != "self-test" and not packed:
                 command += ["--extension", str(args.package.resolve())]

@@ -56,6 +56,37 @@ export function styleWidgetLine(theme: WidgetTheme | undefined, line: string): s
   }
 }
 
+/**
+ * Color function matching the host's status-indicator message color: when the
+ * framed editor embeds the status, Pi colors spinner+message with
+ * `theme.getThinkingBorderColor(thinkingLevel)` (status-indicator.js), so the
+ * summary box must use the same function to blend in. Falls back to muted when
+ * the theme lacks the hook or no thinking level is known.
+ */
+export function statusColorFn(
+  theme: WidgetTheme | undefined,
+  level: string | undefined,
+): (text: string) => string {
+  const host = theme as (WidgetTheme & { getThinkingBorderColor?: (level: string) => (text: string) => string }) | undefined;
+  if (host && typeof host.getThinkingBorderColor === "function" && level !== undefined) {
+    try {
+      const fn = host.getThinkingBorderColor(level);
+      if (typeof fn === "function") {
+        return (text) => {
+          try {
+            return fn(text);
+          } catch {
+            return text;
+          }
+        };
+      }
+    } catch {
+      // Fall through to the muted default.
+    }
+  }
+  return (text) => styleWidgetLine(theme, text);
+}
+
 export type WidgetContent = string[] | ((tui: unknown, theme?: WidgetTheme) => WidgetComponent) | undefined;
 
 export interface UiAdapter {
@@ -84,11 +115,13 @@ export class UiController {
   private disposed = false;
 
   private readonly frameInner: () => number;
+  private readonly thinkingLevel: () => string | undefined;
 
-  constructor(ui: UiAdapter, opts: { innerWidth?: () => number } = {}) {
+  constructor(ui: UiAdapter, opts: { innerWidth?: () => number; thinkingLevel?: () => string | undefined } = {}) {
     this.ui = ui;
     // Box edges span the underlying Pi status message when the caller knows it.
     this.frameInner = opts.innerWidth ?? (() => 0);
+    this.thinkingLevel = opts.thinkingLevel ?? (() => undefined);
   }
 
   /** Show/replace the chat prefill working-message line (null clears everything). */
@@ -226,7 +259,8 @@ export class UiController {
           render: (width: number) => {
             try {
               const text = renderAtWidth ? renderAtWidth(width) : line;
-              return frameSummaryLines(text, width, this.frameInner()).map((l) => styleWidgetLine(theme, l));
+              const colorize = statusColorFn(theme, this.thinkingLevel());
+              return frameSummaryLines(text, width, this.frameInner()).map(colorize);
             } catch {
               this.widgetDisabled = true;
               return [];

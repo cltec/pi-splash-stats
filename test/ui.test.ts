@@ -162,6 +162,32 @@ test("summary box edges span the underlying Pi message width when supplied", () 
   controller.dispose();
 });
 
+test("widget lines use the host thinking color when the theme exposes it", () => {
+  const { adapter, calls } = makeUi();
+  const controller = new UiController(adapter, { thinkingLevel: () => "medium" });
+  controller.showGeneration("≈5 tok");
+  const theme: FakeTheme & { getThinkingBorderColor(level: string): (text: string) => string } = {
+    fg: (token, text) => `<${token}>${text}</${token}>`,
+    getThinkingBorderColor: (level) => (text) => `[${level}:${text}]`,
+  };
+  const raw = framed("≈5 tok");
+  assert.deepEqual(
+    widgetText(calls[calls.length - 1].args[1], 120, theme),
+    [`[medium:${raw[0]}]`, `[medium:${raw[1]}]`],
+    "every box line, borders included, carries the thinking color",
+  );
+  controller.dispose();
+});
+
+test("widget lines fall back to muted when the theme lacks thinking colors", () => {
+  const { adapter, calls } = makeUi();
+  const controller = new UiController(adapter, { thinkingLevel: () => "medium" });
+  controller.showGeneration("≈5 tok");
+  const theme: FakeTheme = { fg: (token, text) => `<${token}>${text}</${token}>` };
+  assert.deepEqual(widgetText(calls[calls.length - 1].args[1], 120, theme), framed("≈5 tok").map((l) => `<muted>${l}</muted>`));
+  controller.dispose();
+});
+
 test("widget lines carry the muted theme token; the working message stays unstyled", async () => {
   const { adapter, calls } = makeUi();
   const controller = new UiController(adapter);

@@ -100,7 +100,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
           setWorkingMessage: (message) => ctx.ui.setWorkingMessage(message),
           setWidget: (key, content) => ctx.ui.setWidget(key, content),
         },
-        { innerWidth: () => state.summaryFrameInner },
+        { innerWidth: () => state.summaryFrameInner, thinkingLevel: () => state.ctx?.thinkingLevel },
       );
     }
     return state.ui;
