@@ -26,7 +26,7 @@
 - Env var set in a non-TUI mode (`print`) → zero discovery calls, no working message, no widget (Task 2).
 - Value is read once at extension load; `/reload` re-invokes `extension()` and re-reads the same immutable value — no per-request re-read (Task 2; existing reload-safe test at `test/extension.test.ts:477` must stay green).
 - Chat working-message surface and summary above-editor widget surface render the same selected style (Task 2 covers chat; the summary assertion extends `test/summary-observer.test.ts`).
-- Ribbon glyphs render correctly in a real terminal (Block Elements U+258C / Box Drawing U+2500) — PTY evidence, not just unit strings (Task 4).
+- Ribbon glyphs render correctly in a real terminal (Block Elements U+25AC / Box Drawing U+2500) — PTY evidence, not just unit strings (Task 4).
 
 ---
 
@@ -182,7 +182,7 @@ git commit -m "feat(adapter): select prefill bar style via PI_SPLASHSTATS_BAR_TY
 - [ ] **Step 1: Update `SPECIFICATION.md` §8.2**
 
 Replace the prefill illustrative line with the ribbon default:
-`Prefilling... ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬  40% · 30s · 1234.5 tok/s`
+`Prefilling... ▬▬▬▬▬▬▬▬────────────  40% · 30s · 1234.5 tok/s`
 Keep the "20-cell filled/empty bar" bullet (style-neutral) and add one bullet:
 "The bar style is selected by the `PI_SPLASHSTATS_BAR_TYPE` environment variable: `0` renders the classic block style (`█`/`░`), `1` renders the ribbon style (`▬`/`─`); unset or invalid values render the ribbon style. The value is read once when the extension loads."
 
@@ -198,11 +198,11 @@ Under `## [Unreleased]`, add a `### Changed` entry:
 
 - [ ] **Step 4: Update the verify-skill feature map**
 
-`.cursor/skills/verify-pi-splash-stats/features/summaries.md` line 30: update the example line to the ribbon glyphs (`Prefilling... ▬▬▬▬▬▬▬▬▬▬────────────  50% · 2s · 20.0 tok/s`).
+`.cursor/skills/verify-pi-splash-stats/features/summaries.md` line 30: update the example line to the ribbon glyphs (`Prefilling... ▬▬▬▬▬▬▬▬▬▬──────────  50% · 2s · 20.0 tok/s`).
 
 - [ ] **Step 5: Verify no stale glyph references remain**
 
-Run: `rg -n "█|░" --glob '!node_modules' --glob '!.verification-evidence' . && rg -Ln "█|░" .agents/skills/verify-pi-splash-stats/`
+Run: `rg -n "█|░" --glob '!node_modules' --glob '!.verification-evidence' . && rg -ln "█|░" .cursor/skills/verify-pi-splash-stats/features/` (expecting EMPTY output)
 Expected: the only remaining `█`/`░` hits are the deliberate classic-style references in `SPECIFICATION.md`, `README.md`, `CHANGELOG.md`, `src/format.ts`, and `test/format.test.ts`; zero hits in the feature map.
 
 - [ ] **Step 6: Commit**

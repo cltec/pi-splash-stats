@@ -49,7 +49,7 @@ The prefill progress bar currently renders as a full-block bar (`█████
 - `parseBarType(raw: string | undefined): BarType` — exact-string match: `"0"` → classic, `"1"` → ribbon, everything else (unset, empty, padded, unknown) → ribbon.
 - `formatBar(percent: number, cells: number = BAR_CELLS, barType: BarType = "ribbon")` and `prefillLine(display, width = Number.MAX_SAFE_INTEGER, barType = "ribbon")` thread the style through; the module doc comment notes the env var.
 - `src/index.ts` reads `process.env.PI_SPLASHSTATS_BAR_TYPE` once inside `extension()` (a `/reload` re-invokes `extension()`, re-reading the same immutable value) and passes `barType` to `prefillLine` for both the chat and summary surfaces.
-- 50% example: `Prefilling... ▬▬▬▬▬▬▬▬▬▬────────────  50% · 3s · 20.0 tok/s`
+- 50% example: `Prefilling... ▬▬▬▬▬▬▬▬▬▬──────────  50% · 3s · 20.0 tok/s`
 
 ## Left to the builder
 
