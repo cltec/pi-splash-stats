@@ -26,7 +26,7 @@ The prefill progress bar currently renders as a full-block bar (`█████
 - Pure logic stays in `src/format.ts`; `src/index.ts` stays thin wiring. The adapter reads the environment variable (process input) and threads the parsed value into the pure formatters.
 - Reading one environment variable is an intentional, user-approved exception to the "reads no configuration" invariant in the root `AGENTS.md`; it is process environment, not files or network. The spec and README document it.
 - No new dependencies; no enums (string union); TypeScript is stripped, not typechecked.
-- Both glyph pairs are single-cell wide, so line length and the narrow-width adaptation thresholds stay identical between styles.
+- Both glyph pairs are single-cell wide under standard (East Asian Ambiguous = narrow) terminal settings, so line length and the narrow-width adaptation thresholds stay identical between styles. Caveat: `─` and `█` are East Asian Ambiguous while `▬` and `░` are not; a terminal configured to render ambiguous glyphs double-width displays the classic bar in more columns.
 - Tests are offline and deterministic: `process.env` manipulation is saved and restored; no Pi process, no network.
 - `SPECIFICATION.md` is the behavior contract: §8.2 is updated in the same change as the code.
 

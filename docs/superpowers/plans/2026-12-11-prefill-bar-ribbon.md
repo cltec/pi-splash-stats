@@ -14,7 +14,7 @@
 
 - No new runtime dependencies; no build, lint, or typecheck step. No enums, parameter properties, or namespaces (Node strips types only).
 - The extension stays completely silent in print/JSON/RPC modes (SPEC §8.4): the env var must never cause discovery, enrichment, or UI outside TUI.
-- Bar cell counts are invariant: 20 full / 10 narrow / 6 tiny (SPEC §8.2); rendered line length must be identical between both styles.
+- Bar cell counts are invariant: 20 full / 10 narrow / 6 tiny (SPEC §8.2); rendered line length must be identical between both styles in single-width (East Asian Ambiguous = narrow) terminal settings — ambiguous glyphs (`─`, `█`) may render double-width in terminals configured that way.
 - Tests are offline and deterministic: no Pi process, no network, no `npm pack`; `process.env` changes are saved and restored (finally).
 - `SPECIFICATION.md` is the behavior contract — §8.2 is updated in the same change as the code.
 - Conventional commits: `type(scope): subject`.

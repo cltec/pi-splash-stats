@@ -197,7 +197,9 @@ Open an issue at https://github.com/cltec/pi-splash-stats/issues for reproducibl
 
 ## Security
 
-The extension runs no external commands and reads no configuration. At runtime it makes a single
+The extension runs no external commands and reads no configuration files; its only setting is the
+optional cosmetic `PI_SPLASHSTATS_BAR_TYPE` environment variable (prefill bar style only). At
+runtime it makes a single
 bounded, cached discovery request to the Splash backend and otherwise only observes the inference
 traffic Pi already sends. Extensions run inside the Pi process with the same operating-system
 permissions as Pi, so review any extension before installing it. Report vulnerabilities privately;
