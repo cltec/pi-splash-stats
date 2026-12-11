@@ -29,6 +29,22 @@ export interface WidgetTheme {
   fg(token: string, text: string): string;
 }
 
+/**
+ * Frame one summary stats line as an ASCII box: top border plus pipe sides,
+ * indented so the inner text lands on Pi's status-message column (issue #10).
+ * Pi's own dash line below closes the box visually. Narrow widths shed the
+ * frame progressively: top border, then sides, then the indent.
+ */
+export function frameSummaryLines(text: string, width: number): string[] {
+  const pad = " ".repeat(Math.max(0, SUMMARY_ALIGN_COLS - 2));
+  if (width >= text.length + SUMMARY_ALIGN_COLS + 2) {
+    return [pad + "┌" + "─".repeat(text.length + 2) + "┐", pad + "│ " + text + " │"];
+  }
+  if (width >= text.length + 4) return [pad + "│ " + text + " │"];
+  if (width >= text.length + 1) return [" ".repeat(SUMMARY_ALIGN_COLS) + text];
+  return [text];
+}
+
 /** Widget lines render muted so they sit quietly against Pi's framed UI. */
 export function styleWidgetLine(theme: WidgetTheme | undefined, line: string): string {
   if (!theme || typeof theme.fg !== "function") return line;
@@ -205,14 +221,7 @@ export class UiController {
           render: (width: number) => {
             try {
               const text = renderAtWidth ? renderAtWidth(width) : line;
-              const styled = styleWidgetLine(theme, text);
-              // Align with Pi's status-line message column ("── <spinner> " = 5 cols)
-              // so summary-phase stats sit directly above their phase label; when
-              // the terminal is too narrow for the indent, keep the raw line.
-              const indented = width >= text.length + SUMMARY_ALIGN_COLS
-                ? " ".repeat(SUMMARY_ALIGN_COLS) + styled
-                : styled;
-              return [indented];
+              return frameSummaryLines(text, width).map((l) => styleWidgetLine(theme, l));
             } catch {
               this.widgetDisabled = true;
               return [];

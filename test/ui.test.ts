@@ -34,6 +34,13 @@ function widgetText(content: unknown, width = 120, theme?: FakeTheme): string[] 
 /** Summary widget lines align under Pi's status-line chrome ("── <spinner> "). */
 const aligned = (line: string): string => " ".repeat(SUMMARY_ALIGN_COLS) + line;
 
+/** Framed summary geometry: top border + pipe sides, box indented so the
+ *  inner text lands on Pi's message column; Pi's dash line below closes the box. */
+const framed = (line: string): string[] => {
+  const pad = " ".repeat(SUMMARY_ALIGN_COLS - 2);
+  return [pad + "┌" + "─".repeat(line.length + 2) + "┐", pad + "│ " + line + " │"];
+};
+
 test("identical lines are rendered once (dedupe)", async () => {
   const { adapter, calls } = makeUi();
   const controller = new UiController(adapter);
@@ -42,7 +49,7 @@ test("identical lines are rendered once (dedupe)", async () => {
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "widget");
   assert.equal(calls[0].args[0], WIDGET_KEY);
-  assert.deepEqual(widgetText(calls[0].args[1]), [aligned("Generating... ≈6 tok")]);
+  assert.deepEqual(widgetText(calls[0].args[1]), framed("Generating... ≈6 tok"));
   controller.dispose();
 });
 
@@ -67,12 +74,12 @@ test("generation phase coalesces same-phase updates after the immediate transiti
   // remaining four same-phase lines are still coalesced (SPEC 10.3).
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "widget");
-  assert.deepEqual(widgetText(calls[0].args[1]), [aligned("Generating... ≈0 tok")]);
+  assert.deepEqual(widgetText(calls[0].args[1]), framed("Generating... ≈0 tok"));
   await sleep(COALESCE_MS + 30);
   // Exactly one further coalesced render of the last line within the window.
   assert.equal(calls.length, 2);
   assert.equal(calls[1].method, "widget");
-  assert.deepEqual(widgetText(calls[1].args[1]), [aligned("Generating... ≈4 tok")]);
+  assert.deepEqual(widgetText(calls[1].args[1]), framed("Generating... ≈4 tok"));
   controller.dispose();
 });
 
@@ -124,7 +131,22 @@ test("phase change restores the working message immediately and renders the widg
   assert.equal(calls.length, 3);
   assert.deepEqual(calls[1], { method: "working", args: [undefined] });
   assert.equal(calls[2].method, "widget");
-  assert.deepEqual(widgetText(calls[2].args[1]), [aligned("Generating... ≈2 tok")]);
+  assert.deepEqual(widgetText(calls[2].args[1]), framed("Generating... ≈2 tok"));
+  controller.dispose();
+});
+
+test("summary widget lines shed the frame progressively on narrow widths", () => {
+  const { adapter, calls } = makeUi();
+  const controller = new UiController(adapter);
+  controller.showGeneration("≈5 tok");
+  const wide = widgetText(calls[calls.length - 1].args[1], 120);
+  assert.deepEqual(wide, framed("≈5 tok"), "full frame when it fits");
+  const medium = widgetText(calls[calls.length - 1].args[1], 11);
+  assert.deepEqual(medium, ["   │ ≈5 tok │"], "pipe sides without the top border");
+  const tight = widgetText(calls[calls.length - 1].args[1], 8);
+  assert.deepEqual(tight, [aligned("≈5 tok")], "indented line only");
+  const cramped = widgetText(calls[calls.length - 1].args[1], 4);
+  assert.deepEqual(cramped, ["≈5 tok"], "raw line below the alignment floor");
   controller.dispose();
 });
 
@@ -136,9 +158,10 @@ test("widget lines carry the muted theme token; the working message stays unstyl
   const content = calls[0].args[1];
   assert.equal(typeof content, "function", "widget content is a themed factory");
   const themed: FakeTheme = { fg: (token, text) => `<${token}>${text}</${token}>` };
-  assert.deepEqual(widgetText(content, 120, themed), [aligned("<muted>63.7 tok/s · ≈456 tok</muted>")]);
-  // Without a theme (fakes, degraded host) the raw line survives.
-  assert.deepEqual(widgetText(content), [aligned("63.7 tok/s · ≈456 tok")]);
+  const themedLines = framed("63.7 tok/s · ≈456 tok").map((l) => `<muted>${l}</muted>`);
+  assert.deepEqual(widgetText(content, 120, themed), themedLines);
+  // Without a theme (fakes, degraded host) the raw lines survive.
+  assert.deepEqual(widgetText(content), framed("63.7 tok/s · ≈456 tok"));
   // The chat working-message surface is never themed by this extension.
   controller.showPrefill("Prefilling... 50%");
   await sleep(COALESCE_MS + 30);
