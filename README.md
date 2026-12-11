@@ -10,7 +10,7 @@ no tools, and no responses, and it stays completely silent in every non-interact
 
 During Prefill:
 ```
- ── ⠸ Prefilling... ██████████░░░░░░░░░░  50% · 2s · 20.0 tok/s ─────────────────────
+ ── ⠸ Prefilling... ▬▬▬▬▬▬▬▬▬▬──────────  50% · 2s · 20.0 tok/s ─────────────────────
 
 ```
 During Decode:
@@ -23,7 +23,7 @@ This extension is inspired by [pi-llama-cpp-stats](https://www.npmjs.com/package
 ## What you get
 
 - **Cache-aware prefill progress.** A 20-cell bar with percentage, elapsed time, and uncached
-  throughput (`Prefilling... ████░░░░ NN% · 2s · 20.0 tok/s`). Cached tokens are not re-counted, so
+  throughput (`Prefilling... ▬▬▬▬──── NN% · 2s · 20.0 tok/s`). Cached tokens are not re-counted, so
   the bar reflects the work actually being done.
 - **Live generation count, rate, and elapsed time.** While the answer streams, `Working... 2s · 45.6 tok/s · ≈123 tok` shows the request-local generation time (from the first output chunk), an estimated count marked `≈` until an exact final count replaces it, and an estimated rate. The cumulative rate excludes time-to-first-output and the first output batch, appears only after a later batch. It uses estimated tokens, not backend timing; burst delivery and tokenization affect accuracy. Final counts and native Splash throughput take precedence independently; unavailable final rates are omitted.
 - **TUI only.** The statistics appear only in the interactive terminal UI. RPC, print, and JSON
@@ -79,8 +79,15 @@ Two launch workflows both work and produce equivalent statistics for the same Sp
   Splash discovery protocol and shows stats while that model streams. Arbitrary configured provider
   names do not prevent activation; a non-Splash provider simply shows no stats.
 
-The extension reads no configuration, environment variables, or files, keeps no state between
-invocations, and starts no background work.
+The extension reads no configuration files, keeps no state between invocations, and starts no
+background work. The only setting is the optional bar-style environment variable below.
+
+### Bar style
+
+The prefill progress bar renders in ribbon style (`▬`/`─`) by default. Set
+`PI_SPLASHSTATS_BAR_TYPE=0` in the environment Pi is launched from to restore the classic block
+style (`█`/`░`); `1` or any other value keeps the ribbon style. The value is read when the
+extension loads.
 
 ## Remove
 

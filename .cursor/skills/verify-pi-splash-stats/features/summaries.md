@@ -27,7 +27,7 @@ for chat.
 Latest passing runs (loopback fixture, real Pi 1.5.2 PTY):
 
 - `run compact` → **PASS** — evidence `20261120T233705-5fdffba5`: the gated prefill snapshot shows
-  the above-editor stats (`Prefilling... ██████████░░░░░░░░░░  50% · 2s · 20.0 tok/s`) with Pi's
+  the above-editor stats (`Prefilling... ▬▬▬▬▬▬▬▬▬▬──────────  50% · 2s · 20.0 tok/s`) with Pi's
   `Compacting context...` spinner preserved; the gated generation snapshot shows
   `Generating... ≈5 tok`; the settled idle clears both the stats and the spinner.
 - `run tree` → **PASS** — evidence `20261120T233716-ea6c97c2`: the same gated summary assertions

@@ -5,6 +5,10 @@ This repository follows [Keep a Changelog](https://keepachangelog.com/) for entr
 
 ## [Unreleased]
 
+### Changed
+
+- The prefill progress bar now renders in a cleaner ribbon style (`▬`/`─`) by default. Set `PI_SPLASHSTATS_BAR_TYPE=0` to restore the classic block style (`█`/`░`); `1` or an unset/invalid value keeps the ribbon style.
+
 ## [0.3.1]
 
 ### Added

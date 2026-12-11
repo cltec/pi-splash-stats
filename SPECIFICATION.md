@@ -281,13 +281,14 @@ No extension badge, footer entry, notification, blank widget, or reserved line i
 Illustrative displays, not measured examples:
 
 ```text
-Prefilling... ████████░░░░░░░░░░░░  40% · 30s · 1234.5 tok/s
+Prefilling... ▬▬▬▬▬▬▬▬────────────  40% · 30s · 1234.5 tok/s
 Working... 2s · 45.6 tok/s · ≈1.2k tok
 Working... 2s · ≈1.2k tok
 Working... 3s · 82.4 tok/s · 1.2k tok
 ```
 
 - Use a 20-cell filled/empty bar and a rounded integer percentage.
+- The bar style is selected by the `PI_SPLASHSTATS_BAR_TYPE` environment variable: `0` renders the classic block style (`█`/`░`), `1` renders the ribbon style (`▬`/`─`); unset or invalid values render the ribbon style. The value is read once when the extension loads.
 - Format positive rates to one decimal place with `tok/s`.
 - Format ETA as rounded seconds below one minute; otherwise minutes and seconds, normalizing second overflow.
 - Format counts below 1,000 as integers, below 10,000 with one decimal `k`, and larger counts as rounded `k`, following the reference's compact style.
