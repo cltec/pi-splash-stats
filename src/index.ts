@@ -20,7 +20,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { DiscoveryCache, type AuthContext } from "./discovery.ts";
-import { generationLine, parseBarType, prefillLine, type GenerationDisplay } from "./format.ts";
+import { generationLine, parseBarType, prefillLine, summaryGenerationLine, summaryPrefillLine, type GenerationDisplay } from "./format.ts";
 import { normalizeEndpoint, type CandidateModel } from "./identity.ts";
 import {
   applyOutputChunk,
@@ -148,7 +148,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
     // threaded. Summaries render through the above-editor widget, which
     // re-formats for every supplied width (SPEC 8.1).
     const showGeneration = (display: GenerationDisplay): void => {
-      if (widgetSurface) ui.showGeneration(generationLine(display), width => generationLine(display, width));
+      if (widgetSurface) ui.showGeneration(summaryGenerationLine(display), width => summaryGenerationLine(display, width));
       else ui.showGeneration(generationLine(display), undefined, "working");
     };
 
@@ -158,7 +158,10 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
         const snap = applyProgress(request.prefill, sample);
         if (snap) {
           request.prefillSnap = snap;
-          showPrefill(prefillLine(snap, undefined, barType));
+          // Summary phases drop the phase prefix, ETA, and rate (issue #10);
+          // an empty trimmed line hides the widget instead of showing a blank row.
+          const line = widgetSurface ? summaryPrefillLine(snap, undefined, barType) : prefillLine(snap, undefined, barType);
+          showPrefill(line === "" ? null : line);
         }
       }
     }

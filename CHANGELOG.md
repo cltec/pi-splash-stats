@@ -7,6 +7,7 @@ This repository follows [Keep a Changelog](https://keepachangelog.com/) for entr
 
 ### Changed
 
+- Compaction and branch-summary widget lines are now visually integrated with Pi's own framed status UI (issue #10): they render muted via the host theme token and drop segments Pi already shows — prefill keeps only the progress bar and percentage, generation only the rate and token count (no elapsed time, no phase prefix). Chat-phase lines are unchanged.
 - The prefill progress bar now renders in a cleaner ribbon style (`▬`/`─`) by default. Set `PI_SPLASHSTATS_BAR_TYPE=0` to restore the classic block style (`█`/`░`); `1` or an unset/invalid value keeps the ribbon style.
 
 ## [0.3.1]

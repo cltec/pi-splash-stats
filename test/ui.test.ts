@@ -21,13 +21,25 @@ function makeUi() {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+interface FakeTheme {
+  fg(token: string, text: string): string;
+}
+type WidgetFactory = (tui?: unknown, theme?: FakeTheme) => { render(width: number): string[]; invalidate(): void };
+
+/** Render widget content the way a host would: factories receive theme at render time. */
+function widgetText(content: unknown, width = 120, theme?: FakeTheme): string[] | undefined {
+  return typeof content === "function" ? (content as WidgetFactory)(undefined, theme).render(width) : content as string[] | undefined;
+}
+
 test("identical lines are rendered once (dedupe)", async () => {
   const { adapter, calls } = makeUi();
   const controller = new UiController(adapter);
   controller.showGeneration("Generating... ≈6 tok");
   controller.showGeneration("Generating... ≈6 tok");
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], { method: "widget", args: [WIDGET_KEY, ["Generating... ≈6 tok"]] });
+  assert.equal(calls[0].method, "widget");
+  assert.equal(calls[0].args[0], WIDGET_KEY);
+  assert.deepEqual(widgetText(calls[0].args[1]), ["Generating... ≈6 tok"]);
   controller.dispose();
 });
 
@@ -51,11 +63,13 @@ test("generation phase coalesces same-phase updates after the immediate transiti
   // Only the immediate prefill->generation transition render happened; the
   // remaining four same-phase lines are still coalesced (SPEC 10.3).
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], { method: "widget", args: [WIDGET_KEY, ["Generating... ≈0 tok"]] });
+  assert.equal(calls[0].method, "widget");
+  assert.deepEqual(widgetText(calls[0].args[1]), ["Generating... ≈0 tok"]);
   await sleep(COALESCE_MS + 30);
   // Exactly one further coalesced render of the last line within the window.
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1], { method: "widget", args: [WIDGET_KEY, ["Generating... ≈4 tok"]] });
+  assert.equal(calls[1].method, "widget");
+  assert.deepEqual(widgetText(calls[1].args[1]), ["Generating... ≈4 tok"]);
   controller.dispose();
 });
 
@@ -106,7 +120,26 @@ test("phase change restores the working message immediately and renders the widg
   // Both the restore and the widget render synchronously.
   assert.equal(calls.length, 3);
   assert.deepEqual(calls[1], { method: "working", args: [undefined] });
-  assert.deepEqual(calls[2], { method: "widget", args: [WIDGET_KEY, ["Generating... ≈2 tok"]] });
+  assert.equal(calls[2].method, "widget");
+  assert.deepEqual(widgetText(calls[2].args[1]), ["Generating... ≈2 tok"]);
+  controller.dispose();
+});
+
+test("widget lines carry the muted theme token; the working message stays unstyled", async () => {
+  const { adapter, calls } = makeUi();
+  const controller = new UiController(adapter);
+  controller.showGeneration("63.7 tok/s · ≈456 tok");
+  assert.equal(calls.length, 1);
+  const content = calls[0].args[1];
+  assert.equal(typeof content, "function", "widget content is a themed factory");
+  const themed: FakeTheme = { fg: (token, text) => `<${token}>${text}</${token}>` };
+  assert.deepEqual(widgetText(content, 120, themed), ["<muted>63.7 tok/s · ≈456 tok</muted>"]);
+  // Without a theme (fakes, degraded host) the raw line survives.
+  assert.deepEqual(widgetText(content), ["63.7 tok/s · ≈456 tok"]);
+  // The chat working-message surface is never themed by this extension.
+  controller.showPrefill("Prefilling... 50%");
+  await sleep(COALESCE_MS + 30);
+  assert.deepEqual(calls[calls.length - 1], { method: "working", args: ["Prefilling... 50%"] });
   controller.dispose();
 });
 

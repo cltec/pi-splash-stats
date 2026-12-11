@@ -21,7 +21,22 @@ export interface WidgetComponent {
   invalidate(): void;
 }
 
-export type WidgetContent = string[] | (() => WidgetComponent) | undefined;
+/** Minimal structural view of the host theme token API (no host import needed). */
+export interface WidgetTheme {
+  fg(token: string, text: string): string;
+}
+
+/** Widget lines render muted so they sit quietly against Pi's framed UI. */
+export function styleWidgetLine(theme: WidgetTheme | undefined, line: string): string {
+  if (!theme || typeof theme.fg !== "function") return line;
+  try {
+    return theme.fg("muted", line);
+  } catch {
+    return line;
+  }
+}
+
+export type WidgetContent = string[] | ((tui: unknown, theme?: WidgetTheme) => WidgetComponent) | undefined;
 
 export interface UiAdapter {
   setWorkingMessage(message?: string): void;
@@ -179,18 +194,21 @@ export class UiController {
       if (render.line === this.lastWidget) return;
       try {
         const renderAtWidth = render.renderAtWidth;
-        this.ui.setWidget(WIDGET_KEY, renderAtWidth ? () => ({
+        const line = render.line;
+        // Always a factory: the host supplies the theme at render time so the
+        // line can be styled without this module importing the host package.
+        this.ui.setWidget(WIDGET_KEY, (_tui: unknown, theme?: WidgetTheme) => ({
           // Stateless: reformat for every supplied width, including terminal resize.
           render: (width: number) => {
             try {
-              return [renderAtWidth(width)];
+              return [styleWidgetLine(theme, renderAtWidth ? renderAtWidth(width) : line)];
             } catch {
               this.widgetDisabled = true;
               return [];
             }
           },
           invalidate() {},
-        }) : [render.line]);
+        }));
         this.lastWidget = render.line;
       } catch {
         this.widgetDisabled = true;

@@ -105,6 +105,38 @@ export function prefillLine(display: PrefillDisplay | null, width: number = Numb
   return line;
 }
 
+/**
+ * Summary-phase prefill line (issue #10): bar and percentage only. No phase
+ * prefix, ETA, or rate — Pi's own compaction/summary status line already
+ * labels the phase and its timing. An incomplete report (no percentage)
+ * renders "" so the caller can hide the widget instead of drawing a bogus bar.
+ * Narrow widths shorten the bar, keeping the percentage.
+ */
+export function summaryPrefillLine(display: PrefillDisplay | null, width: number = Number.MAX_SAFE_INTEGER, barType: BarType = "ribbon"): string {
+  if (display === null) return "";
+  if (display.percent === null || !Number.isFinite(display.percent)) return "";
+  const pct = Math.round(clamp(display.percent, 0, 100));
+  const build = (cells: number): string => (cells > 0 ? formatBar(pct, cells, barType) + "  " + pct + "%" : pct + "%");
+  let line = build(BAR_CELLS);
+  if (line.length > width) line = build(NARROW_BAR_CELLS);
+  if (line.length > width) line = build(TINY_BAR_CELLS);
+  if (line.length > width) line = build(0);
+  return line;
+}
+
+/**
+ * Summary-phase generation line (issue #10): rate and count only. No elapsed
+ * time and no phase prefix — Pi's status line owns the phase timing. Narrow
+ * widths drop the rate first; the count always survives.
+ */
+export function summaryGenerationLine(display: GenerationDisplay, width: number = Number.MAX_SAFE_INTEGER): string {
+  const rate = formatRate(display.rate);
+  const count = (display.exact ? "" : "≈") + formatCount(display.count) + " tok";
+  const build = (withRate: boolean): string => (withRate && rate !== null ? rate + " · " + count : count);
+  if (rate !== null && build(true).length > width) return build(false);
+  return build(true);
+}
+
 export interface GenerationDisplay {
   count: number;
   /** True once an exact final count replaced the estimate. */

@@ -168,8 +168,12 @@ test("compaction journey: summary stats render in the above-editor widget, worki
         // bar style selected by PI_SPLASHSTATS_BAR_TYPE.
         const lines = widgetLines(uiCalls);
         const bar = filled.repeat(10) + empty.repeat(10);
-        assert.ok(lines.some((l) => l?.includes("Prefilling") && l.includes("50%") && l.includes(bar)), JSON.stringify(lines));
-        assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
+        // Summary-phase lines are trimmed (issue #10): prefill is exactly the
+        // bar and percentage; generation carries only rate/count segments.
+        // Pi's own status line labels the phase, so no prefix repeats here.
+        assert.ok(lines.some((l) => l === bar + "  50%"), JSON.stringify(lines));
+        assert.ok(lines.some((l) => l !== undefined && l.endsWith("tok")), JSON.stringify(lines));
+        assert.ok(!lines.some((l) => l?.includes("Prefilling") || l?.includes("Working") || /\d+s · /.test(l)), JSON.stringify(lines));
         // The widget is cleared once the summary finalizes.
         assert.equal(lines[lines.length - 1], undefined, "widget cleared after the final chunk");
         // Pi's compaction spinner owns the working message; we never touched it.
@@ -210,8 +214,10 @@ test("branch summary journey: /tree summary renders in the widget", async () => 
     await settle();
 
     const lines = widgetLines(uiCalls);
-    assert.ok(lines.some((l) => l?.includes("Prefilling")), JSON.stringify(lines));
-    assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
+    const bar = "▬".repeat(10) + "─".repeat(10);
+    assert.ok(lines.some((l) => l === bar + "  50%"), JSON.stringify(lines));
+    assert.ok(lines.some((l) => l !== undefined && l.endsWith("tok")), JSON.stringify(lines));
+    assert.ok(!lines.some((l) => l?.includes("Prefilling") || l?.includes("Working")), JSON.stringify(lines));
     assert.ok(!uiCalls.some((c) => c[0] === "working"), "working message untouched for a branch summary");
 
     await pi.emit("session_tree", { newLeafId: "leaf-2", oldLeafId: "leaf-1" }, ctx);
