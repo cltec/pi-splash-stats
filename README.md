@@ -40,14 +40,16 @@ This extension is inspired by [pi-llama-cpp-stats](https://www.npmjs.com/package
 ## Install
 
 ```bash
-# From a local checkout
-pi install /absolute/path/to/pi-splash-stats
+
+# From npm (only after publishing is explicitly enabled)
+pi install npm:@cltec/pi-splash-stats
 
 # From Git
 pi install git:github.com/cltec/pi-splash-stats
 
-# From npm (only after publishing is explicitly enabled)
-pi install npm:@cltec/pi-splash-stats
+# From a local checkout
+pi install /absolute/path/to/pi-splash-stats
+
 ```
 
 For one run without changing Pi settings, use `pi -e /path/to/pi-splash-stats`.
