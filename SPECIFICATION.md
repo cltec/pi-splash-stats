@@ -269,8 +269,8 @@ Use Pi's UI API, not direct terminal writes or replacement of the entire footer.
 | Phase | Prefill display | Generation display |
 | --- | --- | --- |
 | Normal chat / tool-follow-up | `ctx.ui.setWorkingMessage(...)` | Same working message — the generation line replaces the prefill line in the prompt bar (and Pi's static working line). |
-| Manual/automatic/recovery compaction | Above-editor widget keyed `pi-splash-stats`; leave Pi's compaction spinner intact | Same widget switches to generation count. |
-| `/tree` summary | Above-editor widget; leave Pi's summary spinner intact | Same widget switches to generation count. |
+| Manual/automatic/recovery compaction | Above-editor widget keyed `pi-splash-stats`; leave Pi's compaction spinner intact. Line is the trimmed summary form: bar + percentage only (issue #10). | Same widget switches to the trimmed summary form: rate + count only. |
+| `/tree` summary | Above-editor widget; leave Pi's summary spinner intact. Line is the trimmed summary form: bar + percentage only (issue #10). | Same widget switches to the trimmed summary form: rate + count only. |
 
 Chat prefill and generation share the working-message surface: the transient stats line replaces Pi's own static working line in the prompt bar, keeping one coherent line across the request. Summarization phases keep Pi's own spinner intact in the working message and render the stats in the above-editor widget.
 
@@ -295,6 +295,7 @@ Working... 3s · 82.4 tok/s · 1.2k tok
 - Missing rate or ETA removes that segment and its separator; never show `NaN`, `Infinity`, or an unexplained placeholder.
 - A valid but incomplete prefill report may show `Prefilling...` without a percentage. Invalid numeric reports do not overwrite a valid display.
 - Keep one transient line per phase. Adapt to narrow terminals without wrapping into a dashboard; drop ETA and then shorten the bar if necessary, retaining the phase and primary count/percentage.
+- Summary-phase lines (compaction, branch summary) drop the phase prefix, ETA, rate-on-prefill, and elapsed-time segments because Pi's own status line already labels and times the phase: prefill shows only the bar and percentage, generation only the rate and count. They render with the host theme's `muted` token when a theme is available, and fall back to unstyled text otherwise.
 - Do not introduce fixed theme colors that clash with Pi themes.
 
 ### 8.3 Transitions and cleanup

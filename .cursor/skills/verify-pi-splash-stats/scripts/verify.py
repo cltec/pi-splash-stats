@@ -100,8 +100,11 @@ def preflight(args):
         env = clean_env(scratch)
         pv = version(pi, env, scratch / "work")
         nv = version(node, env, scratch / "work")
-    if pv != "1.5.2":
-        raise Blocked(f"Pi {pv} is not the qualified 1.5.2 baseline; qualify/version the harness explicitly.")
+    # The qualified baseline may be overridden for a deliberate compatibility
+    # experiment (e.g. visual verification against the installed Pi); default stays 1.5.2.
+    qualified = os.environ.get("VERIFY_PI_VERSION", "1.5.2")
+    if pv != qualified:
+        raise Blocked(f"Pi {pv} is not the qualified {qualified} baseline; qualify/version the harness explicitly.")
     if tuple(map(int, nv.lstrip("v").split(".")[:3])) < (22, 18, 0):
         raise Blocked(f"Node {nv} is below the specification's 22.18.0 baseline.")
     package = args.package.resolve()
@@ -370,8 +373,9 @@ class Terminal:
 
 
 def no_stats(screen):
-    require("Prefilling" not in screen and "Generating" not in screen,
-            "Stats leaked into idle/ineligible UI")
+    require("Prefilling" not in screen and "Generating" not in screen and "Working" not in screen,
+            "Statistics line present where no statistics are allowed")
+    require(not re.search(r"[▬█]{4,}", screen), "Prefill bar present where no statistics are allowed")
 
 
 def build_settings(scenario):
@@ -526,17 +530,24 @@ def run_summary(terminal, server, evidence, scenario, journey):
         terminal.wait(lambda: time.monotonic() >= end, "summary prefill render")
         screen = terminal.snapshot("summary-prefill")
         require(spinner in screen, "Pi summary spinner missing from prefill snapshot")
-        require("Prefilling" in screen and "50%" in screen, "Expected summary prefill stats")
-        require("20.0 tok/s" in screen, "Expected summary prefill throughput")
+        # Summary-phase prefill is trimmed (issue #10): bar + percentage only,
+        # no phase prefix, ETA, or throughput (Pi's spinner labels the phase).
+        require(re.search(r"[▬█]{4,}[▬█─░]{4,} {2}\d{1,3}%", screen),
+                "Expected summary prefill bar and percentage")
+        require("Prefilling" not in screen, "Summary prefill line kept the chat phase prefix")
+        require("20.0 tok/s" not in screen, "Summary prefill line kept the throughput segment")
         stream["release_prefill"].set()
         terminal.wait(stream["generation"].is_set, "summary generated output")
         end = time.monotonic() + .35
         terminal.wait(lambda: time.monotonic() >= end, "summary generation render")
         screen = terminal.snapshot("summary-generation")
         require(spinner in screen, "Pi summary spinner missing from generation snapshot")
-        require("Generating" in screen and "≈" in screen, "Expected summary generation stats")
-        require(re.search(r"Generating(?:\.\.\.)? ≈\d+(?:\.\d+)?[kM]? tok \(≈\d+\.\d tok/s\)", screen),
-                "Expected parenthesized approximate summary generation rate")
+        # Summary-phase generation is trimmed (issue #10): rate + count only,
+        # no elapsed time and no phase prefix.
+        require(re.search(r"(?:\d+(?:\.\d+)? tok/s · )?[≈]?\d+(?:\.\d+)?[kM]? tok", screen),
+                "Expected summary generation rate/count segments")
+        require("Working" not in screen and "Generating" not in screen,
+                "Summary generation line kept a chat phase prefix")
         require("Prefilling" not in screen, "Prefill remained during summary generation")
         stream["release_generation"].set()
         terminal.wait(stream["done"].is_set, "summary completion")
@@ -547,7 +558,8 @@ def run_summary(terminal, server, evidence, scenario, journey):
             end = time.monotonic() + .25
             terminal.wait(lambda: time.monotonic() >= end, "summary settle render")
             screen = terminal.snapshot("summary-idle")
-            if spinner not in screen and "Prefilling" not in screen and "Generating" not in screen:
+            if (spinner not in screen and "Prefilling" not in screen and "Generating" not in screen
+                    and not re.search(r"[▬█]{4,}|tok/s", screen)):
                 break
             require(time.monotonic() < deadline, "Stale summary spinner/stats after completion")
         if scenario == "tree":
@@ -612,9 +624,9 @@ def run_tui(command, env, scratch, evidence, server, scenario):
                 if other:
                     no_stats(screen)
                 else:
-                    require("Generating" in screen and "≈" in screen, "Expected approximate generation count")
-                    require(re.search(r"Generating(?:\.\.\.)? ≈\d+(?:\.\d+)?[kM]? tok \(≈\d+\.\d tok/s\)", screen),
-                            "Expected parenthesized approximate generation rate")
+                    require("Working" in screen and "≈" in screen, "Expected approximate generation count")
+                    require(re.search(r"Working(?:\.\.\.)? \d+[sm](?: \d+s)? · (?:\d+(?:\.\d+)? tok/s · )?≈\d+(?:\.\d+)?[kM]? tok", screen),
+                            "Expected generation elapsed/count with optional rate (SPEC 8.2)")
                     require("Prefilling" not in screen, "Prefill remained during generation")
                 if abort == "generation":
                     with (evidence / "actions.jsonl").open("a") as f:
@@ -628,7 +640,7 @@ def run_tui(command, env, scratch, evidence, server, scenario):
                 end = time.monotonic() + .25
                 terminal.wait(lambda: time.monotonic() >= end, "settle render")
                 screen = terminal.snapshot(label + "-idle")
-                if "Prefilling" not in screen and "Generating" not in screen:
+                if "Prefilling" not in screen and "Generating" not in screen and "Working" not in screen:
                     break
                 require(time.monotonic() < deadline, "Stale stats after completion/abort")
             if not abort:
@@ -815,7 +827,8 @@ def main():
             command = [info["pi"], "--offline", *([] if packed else ["--no-extensions"]),
                        "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes",
                        "--no-context-files", "--no-approve", *session_flags, "--no-tools",
-                       "--provider", selected, "--model", MODEL, "--thinking", "off",
+                       "--provider", selected, "--model", MODEL,
+                       "--thinking", os.environ.get("VERIFY_PI_THINKING", "off"),
                        "--tui-mode", "regular"]
             if args.command != "self-test" and not packed:
                 command += ["--extension", str(args.package.resolve())]

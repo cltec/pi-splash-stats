@@ -8,3 +8,6 @@ release/
 .verification-evidence/
 .DS_Store
 .worktrees/
+
+# Python byte-code from local harness runs
+__pycache__/

@@ -21,7 +21,73 @@ export interface WidgetComponent {
   invalidate(): void;
 }
 
-export type WidgetContent = string[] | (() => WidgetComponent) | undefined;
+/** Columns of Pi's status-line chrome ("── <spinner> "); summary stats align under it. */
+export const SUMMARY_ALIGN_COLS = 5;
+
+/** Minimal structural view of the host theme token API (no host import needed). */
+export interface WidgetTheme {
+  fg(token: string, text: string): string;
+}
+
+/**
+ * Frame one summary stats line as an ASCII box whose edges span the underlying
+ * Pi status message (issue #10): left edge at the message column, right edge
+ * at the message end (`innerMin` = label length - 2), inner text padded to
+ * fill. Pi's own dash line below closes the box visually. Narrow widths shed
+ * the frame progressively: top border, then sides, then the indent.
+ */
+export function frameSummaryLines(text: string, width: number, innerMin = 0): string[] {
+  const pad = " ".repeat(SUMMARY_ALIGN_COLS);
+  const inner = Math.max(text.length + 2, innerMin);
+  const sides = pad + "│ " + text + " ".repeat(inner - 1 - text.length) + "│";
+  if (width >= inner + SUMMARY_ALIGN_COLS) return [pad + "┌" + "─".repeat(inner) + "┐", sides];
+  if (width >= inner + 2) return [sides];
+  if (width >= text.length + 1) return [" ".repeat(SUMMARY_ALIGN_COLS) + text];
+  return [text];
+}
+
+/** Widget lines render muted so they sit quietly against Pi's framed UI. */
+export function styleWidgetLine(theme: WidgetTheme | undefined, line: string): string {
+  if (!theme || typeof theme.fg !== "function") return line;
+  try {
+    return theme.fg("muted", line);
+  } catch {
+    return line;
+  }
+}
+
+/**
+ * Color function matching the host's status-indicator message color: when the
+ * framed editor embeds the status, Pi colors spinner+message with
+ * `theme.getThinkingBorderColor(thinkingLevel)` (status-indicator.js), so the
+ * summary box must use the same function to blend in. Falls back to muted when
+ * the theme lacks the hook or no thinking level is known.
+ */
+export function statusColorFn(
+  theme: WidgetTheme | undefined,
+  level: string | undefined,
+): (text: string) => string {
+  const host = theme as (WidgetTheme & { getThinkingBorderColor?: (level: string) => (text: string) => string }) | undefined;
+  if (host && typeof host.getThinkingBorderColor === "function" && level !== undefined) {
+    try {
+      const fn = host.getThinkingBorderColor(level);
+      if (typeof fn === "function") {
+        return (text) => {
+          try {
+            return fn(text);
+          } catch {
+            return text;
+          }
+        };
+      }
+    } catch {
+      // Fall through to the muted default.
+    }
+  }
+  return (text) => styleWidgetLine(theme, text);
+}
+
+export type WidgetContent = string[] | ((tui: unknown, theme?: WidgetTheme) => WidgetComponent) | undefined;
 
 export interface UiAdapter {
   setWorkingMessage(message?: string): void;
@@ -48,8 +114,14 @@ export class UiController {
   private widgetDisabled = false;
   private disposed = false;
 
-  constructor(ui: UiAdapter) {
+  private readonly frameInner: () => number;
+  private readonly thinkingLevel: () => string | undefined;
+
+  constructor(ui: UiAdapter, opts: { innerWidth?: () => number; thinkingLevel?: () => string | undefined } = {}) {
     this.ui = ui;
+    // Box edges span the underlying Pi status message when the caller knows it.
+    this.frameInner = opts.innerWidth ?? (() => 0);
+    this.thinkingLevel = opts.thinkingLevel ?? (() => undefined);
   }
 
   /** Show/replace the chat prefill working-message line (null clears everything). */
@@ -179,18 +251,23 @@ export class UiController {
       if (render.line === this.lastWidget) return;
       try {
         const renderAtWidth = render.renderAtWidth;
-        this.ui.setWidget(WIDGET_KEY, renderAtWidth ? () => ({
+        const line = render.line;
+        // Always a factory: the host supplies the theme at render time so the
+        // line can be styled without this module importing the host package.
+        this.ui.setWidget(WIDGET_KEY, (_tui: unknown, theme?: WidgetTheme) => ({
           // Stateless: reformat for every supplied width, including terminal resize.
           render: (width: number) => {
             try {
-              return [renderAtWidth(width)];
+              const text = renderAtWidth ? renderAtWidth(width) : line;
+              const colorize = statusColorFn(theme, this.thinkingLevel());
+              return frameSummaryLines(text, width, this.frameInner()).map(colorize);
             } catch {
               this.widgetDisabled = true;
               return [];
             }
           },
           invalidate() {},
-        }) : [render.line]);
+        }));
         this.lastWidget = render.line;
       } catch {
         this.widgetDisabled = true;

@@ -26,6 +26,7 @@ This extension is inspired by [pi-llama-cpp-stats](https://www.npmjs.com/package
   throughput (`Prefilling... ▬▬▬▬▬▬▬▬──────────── NN% · 2s · 20.0 tok/s`). Cached tokens are not re-counted, so
   the bar reflects the work actually being done.
 - **Live generation count, rate, and elapsed time.** While the answer streams, `Working... 2s · 45.6 tok/s · ≈123 tok` shows the request-local generation time (from the first output chunk), an estimated count marked `≈` until an exact final count replaces it, and an estimated rate. The cumulative rate excludes time-to-first-output and the first output batch, appears only after a later batch. It uses estimated tokens, not backend timing; burst delivery and tokenization affect accuracy. Final counts and native Splash throughput take precedence independently; unavailable final rates are omitted.
+- **Quiet summary stats while compacting.** During compaction and `/tree` branch summaries, Pi's own `Compacting context...` status line already labels the phase, so the extension's widget line stays quiet: only the progress bar and percentage while prefilling, and only the rate and token count while generating, rendered muted against the frame.
 - **TUI only.** The statistics appear only in the interactive terminal UI. RPC, print, and JSON
   modes produce no statistics messages, no terminal output, no notifications, and no transcript
   entries. 

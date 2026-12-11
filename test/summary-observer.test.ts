@@ -102,8 +102,20 @@ function summaryFetch(modelsBody: string, frames: string[]) {
 }
 
 function widgetLines(uiCalls: unknown[][]): (string | undefined)[] {
-  return uiCalls.filter((c) => c[0] === "widget" && c[1] === "pi-splash-stats").map((c) => c[2]?.[0]);
+  // Widget content is a framed pair (border + stats line); the stats line is last.
+  return uiCalls
+    .filter((c) => c[0] === "widget" && c[1] === "pi-splash-stats")
+    .map((c) => (Array.isArray(c[2]) ? c[2][c[2].length - 1] : c[2]));
 }
+
+/** Stats line as framed by frameSummaryLines: edges span the underlying Pi
+ *  message label (inner = label length - 2 between the pipe sides). */
+const COMPACT_LABEL = "Compacting context... (escape to cancel)";
+const BRANCH_LABEL = "Summarizing branch... (escape to cancel)";
+const framedStats = (line: string, innerMin: number): string => {
+  const inner = Math.max(line.length + 2, innerMin);
+  return " ".repeat(5) + "│ " + line + " ".repeat(inner - 1 - line.length) + "│";
+};
 
 test("registers the summary lifecycle listeners in addition to the chat ones", () => {
   const pi = makePi();
@@ -168,8 +180,12 @@ test("compaction journey: summary stats render in the above-editor widget, worki
         // bar style selected by PI_SPLASHSTATS_BAR_TYPE.
         const lines = widgetLines(uiCalls);
         const bar = filled.repeat(10) + empty.repeat(10);
-        assert.ok(lines.some((l) => l?.includes("Prefilling") && l.includes("50%") && l.includes(bar)), JSON.stringify(lines));
-        assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
+        // Summary-phase lines are trimmed (issue #10): prefill is exactly the
+        // bar and percentage; generation carries only rate/count segments.
+        // Pi's own status line labels the phase, so no prefix repeats here.
+        assert.ok(lines.some((l) => l === framedStats(bar + "  50%", COMPACT_LABEL.length - 2)), JSON.stringify(lines));
+        assert.ok(lines.some((l) => l !== undefined && l.replace(/ +│$/, "").endsWith("tok")), JSON.stringify(lines));
+        assert.ok(!lines.some((l) => l?.includes("Prefilling") || l?.includes("Working") || /\d+s · /.test(l)), JSON.stringify(lines));
         // The widget is cleared once the summary finalizes.
         assert.equal(lines[lines.length - 1], undefined, "widget cleared after the final chunk");
         // Pi's compaction spinner owns the working message; we never touched it.
@@ -210,8 +226,10 @@ test("branch summary journey: /tree summary renders in the widget", async () => 
     await settle();
 
     const lines = widgetLines(uiCalls);
-    assert.ok(lines.some((l) => l?.includes("Prefilling")), JSON.stringify(lines));
-    assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
+    const bar = "▬".repeat(10) + "─".repeat(10);
+    assert.ok(lines.some((l) => l === framedStats(bar + "  50%", BRANCH_LABEL.length - 2)), JSON.stringify(lines));
+    assert.ok(lines.some((l) => l !== undefined && l.replace(/ +│$/, "").endsWith("tok")), JSON.stringify(lines));
+    assert.ok(!lines.some((l) => l?.includes("Prefilling") || l?.includes("Working")), JSON.stringify(lines));
     assert.ok(!uiCalls.some((c) => c[0] === "working"), "working message untouched for a branch summary");
 
     await pi.emit("session_tree", { newLeafId: "leaf-2", oldLeafId: "leaf-1" }, ctx);
