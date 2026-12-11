@@ -3,7 +3,7 @@
 Notable changes to this project. Entries are grouped by release; the latest is listed first.
 This repository follows [Keep a Changelog](https://keepachangelog.com/) for entry style.
 
-## [Unreleased]
+## [0.4.0]
 
 ### Changed
 
