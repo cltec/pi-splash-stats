@@ -30,17 +30,18 @@ export interface WidgetTheme {
 }
 
 /**
- * Frame one summary stats line as an ASCII box: top border plus pipe sides,
- * indented so the inner text lands on Pi's status-message column (issue #10).
- * Pi's own dash line below closes the box visually. Narrow widths shed the
- * frame progressively: top border, then sides, then the indent.
+ * Frame one summary stats line as an ASCII box whose edges span the underlying
+ * Pi status message (issue #10): left edge at the message column, right edge
+ * at the message end (`innerMin` = label length - 2), inner text padded to
+ * fill. Pi's own dash line below closes the box visually. Narrow widths shed
+ * the frame progressively: top border, then sides, then the indent.
  */
-export function frameSummaryLines(text: string, width: number): string[] {
-  const pad = " ".repeat(Math.max(0, SUMMARY_ALIGN_COLS - 2));
-  if (width >= text.length + SUMMARY_ALIGN_COLS + 2) {
-    return [pad + "┌" + "─".repeat(text.length + 2) + "┐", pad + "│ " + text + " │"];
-  }
-  if (width >= text.length + 4) return [pad + "│ " + text + " │"];
+export function frameSummaryLines(text: string, width: number, innerMin = 0): string[] {
+  const pad = " ".repeat(SUMMARY_ALIGN_COLS);
+  const inner = Math.max(text.length + 2, innerMin);
+  const sides = pad + "│ " + text + " ".repeat(inner - 1 - text.length) + "│";
+  if (width >= inner + SUMMARY_ALIGN_COLS) return [pad + "┌" + "─".repeat(inner) + "┐", sides];
+  if (width >= inner + 2) return [sides];
   if (width >= text.length + 1) return [" ".repeat(SUMMARY_ALIGN_COLS) + text];
   return [text];
 }
@@ -82,8 +83,12 @@ export class UiController {
   private widgetDisabled = false;
   private disposed = false;
 
-  constructor(ui: UiAdapter) {
+  private readonly frameInner: () => number;
+
+  constructor(ui: UiAdapter, opts: { innerWidth?: () => number } = {}) {
     this.ui = ui;
+    // Box edges span the underlying Pi status message when the caller knows it.
+    this.frameInner = opts.innerWidth ?? (() => 0);
   }
 
   /** Show/replace the chat prefill working-message line (null clears everything). */
@@ -221,7 +226,7 @@ export class UiController {
           render: (width: number) => {
             try {
               const text = renderAtWidth ? renderAtWidth(width) : line;
-              return frameSummaryLines(text, width).map((l) => styleWidgetLine(theme, l));
+              return frameSummaryLines(text, width, this.frameInner()).map((l) => styleWidgetLine(theme, l));
             } catch {
               this.widgetDisabled = true;
               return [];

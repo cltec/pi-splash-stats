@@ -64,6 +64,9 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
     summaryRequest: null as RequestState | null,
     /** The foreground operation owning the display. */
     phase: "chat" as Phase,
+    /** Inner width (label length - 2) of the underlying Pi status message, so
+     *  the summary box edges span it; 0 when unknown. */
+    summaryFrameInner: 0,
     ui: null as UiController | null,
     discovery: new DiscoveryCache(),
     /** Dispose function for the installed fetch observer, or null. */
@@ -92,10 +95,13 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   const ensureUi = (ctx: ExtensionContext): UiController | null => {
     if (ctx.mode !== "tui" || !ctx.ui) return null;
     if (!state.ui) {
-      state.ui = new UiController({
-        setWorkingMessage: (message) => ctx.ui.setWorkingMessage(message),
-        setWidget: (key, content) => ctx.ui.setWidget(key, content),
-      });
+      state.ui = new UiController(
+        {
+          setWorkingMessage: (message) => ctx.ui.setWorkingMessage(message),
+          setWidget: (key, content) => ctx.ui.setWidget(key, content),
+        },
+        { innerWidth: () => state.summaryFrameInner },
+      );
     }
     return state.ui;
   };
@@ -334,11 +340,26 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   });
 
   // --- Summary lifecycle (SPEC 9) -----------------------------------------
+  // Mirror the host's status-line label (Pi status-indicator.js) so the stats
+  // box edges span exactly the underlying message. The cancel hint follows the
+  // default "escape" binding; a remapped app.interrupt shifts the right edge by
+  // the delta until Pi exposes keybinding hints through the extension context.
+  const CANCEL_HINT = "(escape to cancel)";
+  const compactLabelInner = (reason: string | undefined): number => {
+    const label = reason === "threshold"
+      ? `Auto-compacting... ${CANCEL_HINT}`
+      : reason === "overflow"
+        ? `Context overflow detected, Auto-compacting... ${CANCEL_HINT}`
+        : `Compacting context... ${CANCEL_HINT}`;
+    return label.length - 2;
+  };
+  const BRANCH_LABEL_INNER = `Summarizing branch... ${CANCEL_HINT}`.length - 2;
   // Compaction begins: the summary request will be observed by the fetch
   // observer. Show nothing until progress data arrives (SPEC 8.1).
-  pi.on("session_before_compact", () => {
+  pi.on("session_before_compact", (event) => {
     if (state.disposed || !state.ctx) return;
     state.phase = "compaction";
+    state.summaryFrameInner = compactLabelInner(event?.reason);
     ensureUi(state.ctx);
   });
 
@@ -346,6 +367,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   pi.on("session_compact", () => {
     if (state.disposed) return;
     state.phase = "chat";
+    state.summaryFrameInner = 0;
     finalizeSummaryRequest();
   });
 
@@ -353,6 +375,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   pi.on("session_compact_failed", () => {
     if (state.disposed) return;
     state.phase = "chat";
+    state.summaryFrameInner = 0;
     finalizeSummaryRequest();
   });
 
@@ -361,6 +384,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
     if (state.disposed || !state.ctx) return;
     if (event.preparation?.userWantsSummary) {
       state.phase = "branch";
+      state.summaryFrameInner = BRANCH_LABEL_INNER;
       ensureUi(state.ctx);
     }
   });
@@ -369,6 +393,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   pi.on("session_tree", () => {
     if (state.disposed) return;
     state.phase = "chat";
+    state.summaryFrameInner = 0;
     finalizeSummaryRequest();
   });
 

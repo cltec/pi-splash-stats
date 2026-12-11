@@ -34,11 +34,13 @@ function widgetText(content: unknown, width = 120, theme?: FakeTheme): string[] 
 /** Summary widget lines align under Pi's status-line chrome ("── <spinner> "). */
 const aligned = (line: string): string => " ".repeat(SUMMARY_ALIGN_COLS) + line;
 
-/** Framed summary geometry: top border + pipe sides, box indented so the
- *  inner text lands on Pi's message column; Pi's dash line below closes the box. */
-const framed = (line: string): string[] => {
-  const pad = " ".repeat(SUMMARY_ALIGN_COLS - 2);
-  return [pad + "┌" + "─".repeat(line.length + 2) + "┐", pad + "│ " + line + " │"];
+/** Framed summary geometry (Option A): box edges span the underlying Pi
+ *  message; left edge at the message column, inner text padded to fill. */
+const framed = (line: string, innerMin = 0): string[] => {
+  const pad = " ".repeat(SUMMARY_ALIGN_COLS);
+  const inner = Math.max(line.length + 2, innerMin);
+  const trail = " ".repeat(inner - 1 - line.length);
+  return [pad + "┌" + "─".repeat(inner) + "┐", pad + "│ " + line + trail + "│"];
 };
 
 test("identical lines are rendered once (dedupe)", async () => {
@@ -142,11 +144,21 @@ test("summary widget lines shed the frame progressively on narrow widths", () =>
   const wide = widgetText(calls[calls.length - 1].args[1], 120);
   assert.deepEqual(wide, framed("≈5 tok"), "full frame when it fits");
   const medium = widgetText(calls[calls.length - 1].args[1], 11);
-  assert.deepEqual(medium, ["   │ ≈5 tok │"], "pipe sides without the top border");
+  assert.deepEqual(medium, ["     │ ≈5 tok │"], "pipe sides without the top border");
   const tight = widgetText(calls[calls.length - 1].args[1], 8);
   assert.deepEqual(tight, [aligned("≈5 tok")], "indented line only");
   const cramped = widgetText(calls[calls.length - 1].args[1], 4);
   assert.deepEqual(cramped, ["≈5 tok"], "raw line below the alignment floor");
+  controller.dispose();
+});
+
+test("summary box edges span the underlying Pi message width when supplied", () => {
+  const { adapter, calls } = makeUi();
+  const controller = new UiController(adapter, { innerWidth: () => 37 });
+  controller.showGeneration("≈5 tok");
+  const lines = widgetText(calls[calls.length - 1].args[1], 120);
+  assert.deepEqual(lines, framed("≈5 tok", 37), "box spans the message label width");
+  assert.ok((lines[0] as string[]).length === SUMMARY_ALIGN_COLS + 39, "outer width equals the label length");
   controller.dispose();
 });
 
