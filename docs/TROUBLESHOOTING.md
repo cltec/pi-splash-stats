@@ -119,7 +119,8 @@ They are treated as shipping files. Move development material outside the allowl
 
 - **The extension makes no model call of its own.** It only observes and enriches the inference
   traffic Pi already sends, plus a single bounded (2s) cached discovery request to verify the provider
-  identity. It reads no configuration, environment variables, or files, and keeps no persistent state.
+  identity. It reads no configuration files and keeps no persistent state; its only process input
+  is the optional cosmetic `PI_SPLASHSTATS_BAR_TYPE` environment variable (prefill bar style).
 - **Silence is a feature, not a failure.** RPC, print, and JSON modes produce no statistics messages,
   terminal output, notifications, transcript entries, or protocol additions. If you see stats outside
   the TUI, that is a regression — report it.

@@ -184,7 +184,9 @@ is the bounded discovery request, which has a 2s deadline.
 
 ## Security and data
 
-- The extension reads no environment variables, files, or Pi configuration.
+- The extension reads exactly one optional cosmetic environment variable
+  (`PI_SPLASHSTATS_BAR_TYPE`, prefill bar style only); it reads no configuration files,
+  credentials, or other environment variables.
 - It makes a single bounded, cached discovery request to the Splash backend (2s deadline) to verify
   provider identity; it makes no other network calls and does not call a model.
 - It emits no output in non-TUI modes and logs nothing.
