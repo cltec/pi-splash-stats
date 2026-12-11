@@ -20,7 +20,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { DiscoveryCache, type AuthContext } from "./discovery.ts";
-import { generationLine, prefillLine, type GenerationDisplay } from "./format.ts";
+import { generationLine, parseBarType, prefillLine, type GenerationDisplay } from "./format.ts";
 import { normalizeEndpoint, type CandidateModel } from "./identity.ts";
 import {
   applyOutputChunk,
@@ -48,6 +48,9 @@ interface ModelLike {
 }
 
 export default function extension(pi: ExtensionAPI, now: () => number = () => performance.now()): void {
+  // Bar style is chosen once at load, not per request: PI_SPLASHSTATS_BAR_TYPE
+  // "0" renders classic blocks, anything else (including unset) renders ribbon.
+  const barType = parseBarType(process.env.PI_SPLASHSTATS_BAR_TYPE);
   const state = {
     /** Increments on every session_start; identifies the runtime/session. */
     runtimeGeneration: 0,
@@ -155,7 +158,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
         const snap = applyProgress(request.prefill, sample);
         if (snap) {
           request.prefillSnap = snap;
-          showPrefill(prefillLine(snap));
+          showPrefill(prefillLine(snap, undefined, barType));
         }
       }
     }
