@@ -5,7 +5,23 @@
  * carry, compact counts, `≈` for estimates, missing segments dropped with
  * their separators, narrow-width adaptation (drop ETA, then shorten the
  * bar). Never emits NaN, Infinity, or unexplained placeholders.
+ *
+ * Bar styles: `classic` blocks (`█`/`░`) and `ribbon` (`▬`/`─`, default),
+ * selected via `PI_SPLASHSTATS_BAR_TYPE` ("0" classic, "1" ribbon).
  */
+
+export type BarType = "classic" | "ribbon";
+
+/** Exact-match style selection: "0" → classic, "1" → ribbon, else ribbon. */
+export function parseBarType(raw: string | undefined): BarType {
+  return raw === "0" ? "classic" : "ribbon";
+}
+
+/** Filled/empty glyphs per style; both styles keep identical line lengths. */
+const BAR_GLYPHS: Record<BarType, readonly [string, string]> = {
+  classic: ["█", "░"],
+  ribbon: ["▬", "─"],
+};
 
 export const BAR_CELLS = 20;
 export const NARROW_BAR_CELLS = 10;
@@ -43,10 +59,11 @@ export function formatEta(ms: number | null | undefined): string | null {
   return minutes + "m " + (seconds % 60) + "s";
 }
 
-export function formatBar(percent: number, cells: number = BAR_CELLS): string {
-  if (!Number.isFinite(percent)) return "░".repeat(cells);
+export function formatBar(percent: number, cells: number = BAR_CELLS, barType: BarType = "ribbon"): string {
+  const [filledGlyph, emptyGlyph] = BAR_GLYPHS[barType];
+  if (!Number.isFinite(percent)) return emptyGlyph.repeat(cells);
   const filled = clamp(Math.round((percent / 100) * cells), 0, cells);
-  return "█".repeat(filled) + "░".repeat(cells - filled);
+  return filledGlyph.repeat(filled) + emptyGlyph.repeat(cells - filled);
 }
 
 export interface PrefillDisplay {
@@ -61,14 +78,14 @@ export interface PrefillDisplay {
  * widths drop the ETA first, then shorten the bar, keeping phase and the
  * primary percentage.
  */
-export function prefillLine(display: PrefillDisplay | null, width: number = Number.MAX_SAFE_INTEGER): string {
+export function prefillLine(display: PrefillDisplay | null, width: number = Number.MAX_SAFE_INTEGER, barType: BarType = "ribbon"): string {
   if (display === null) return "Prefilling...";
   const eta = formatEta(display.etaMs);
   const rate = formatRate(display.rate);
   const build = (cells: number, withEta: boolean, withRate: boolean): string => {
     let line = "Prefilling...";
     if (display.percent !== null && Number.isFinite(display.percent)) {
-      line += " " + formatBar(clamp(display.percent, 0, 100), cells) + "  " + Math.round(clamp(display.percent, 0, 100)) + "%";
+      line += " " + formatBar(clamp(display.percent, 0, 100), cells, barType) + "  " + Math.round(clamp(display.percent, 0, 100)) + "%";
     }
     if (withEta && eta) line += " · " + eta;
     if (withRate && rate) line += " · " + rate;

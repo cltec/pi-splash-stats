@@ -8,17 +8,43 @@ import {
   formatEta,
   formatRate,
   generationLine,
+  parseBarType,
   prefillLine,
 } from "../src/format.ts";
 
 test("bar: 20 filled/empty cells, rounded, clamped", () => {
-  assert.equal(formatBar(0), "░".repeat(20));
-  assert.equal(formatBar(100), "█".repeat(20));
-  assert.equal(formatBar(40), "█".repeat(8) + "░".repeat(12));
-  assert.equal(formatBar(50), "█".repeat(10) + "░".repeat(10));
+  assert.equal(formatBar(0), "─".repeat(20));
+  assert.equal(formatBar(100), "▬".repeat(20));
+  assert.equal(formatBar(40), "▬".repeat(8) + "─".repeat(12));
+  assert.equal(formatBar(50), "▬".repeat(10) + "─".repeat(10));
   assert.equal(formatBar(150).length, 20); // clamped
-  assert.equal(formatBar(Number.NaN), "░".repeat(20));
+  assert.equal(formatBar(Number.NaN), "─".repeat(20));
   assert.equal(BAR_CELLS, 20);
+});
+
+test("formatBar ribbon style (default)", () => {
+  assert.equal(formatBar(50, 20, "ribbon"), "▬".repeat(10) + "─".repeat(10));
+  assert.equal(formatBar(40, 20, "ribbon"), "▬".repeat(8) + "─".repeat(12));
+  assert.equal(formatBar(0, 20, "ribbon"), "─".repeat(20));
+  assert.equal(formatBar(100, 20, "ribbon"), "▬".repeat(20));
+  assert.equal(formatBar(Number.NaN, 20, "ribbon"), "─".repeat(20));
+  assert.equal(formatBar(50), "▬".repeat(10) + "─".repeat(10)); // default style
+});
+
+test("formatBar classic style is unchanged", () => {
+  assert.equal(formatBar(50, 20, "classic"), "█".repeat(10) + "░".repeat(10));
+  assert.equal(formatBar(40, 20, "classic"), "█".repeat(8) + "░".repeat(12));
+  assert.equal(formatBar(Number.NaN, 20, "classic"), "░".repeat(20));
+});
+
+test("parseBarType maps env values with ribbon default", () => {
+  assert.equal(parseBarType("0"), "classic");
+  assert.equal(parseBarType("1"), "ribbon");
+  assert.equal(parseBarType(undefined), "ribbon");
+  assert.equal(parseBarType(""), "ribbon");
+  assert.equal(parseBarType("2"), "ribbon");
+  assert.equal(parseBarType(" 0"), "ribbon");
+  assert.equal(parseBarType("classic"), "ribbon");
 });
 
 test("counts: <1k integers, <10k one-decimal k, larger rounded k", () => {
@@ -56,8 +82,8 @@ test("ETA: seconds below a minute, minutes+seconds with carry above", () => {
 
 test("prefill line: segments drop with separators; phase alone when incomplete", () => {
   const full = prefillLine({ percent: 40, rate: 1234.5, etaMs: 30_000 });
-  assert.equal(full, "Prefilling... " + "████████░░░░░░░░░░░░" + "  40% · 30s · 1234.5 tok/s");
-  assert.equal(prefillLine({ percent: 40, rate: null, etaMs: null }), "Prefilling... " + "████████░░░░░░░░░░░░" + "  40%");
+  assert.equal(full, "Prefilling... " + "▬▬▬▬▬▬▬▬────────────" + "  40% · 30s · 1234.5 tok/s");
+  assert.equal(prefillLine({ percent: 40, rate: null, etaMs: null }), "Prefilling... " + "▬▬▬▬▬▬▬▬────────────" + "  40%");
   assert.equal(prefillLine({ percent: null, rate: 12.3, etaMs: null }), "Prefilling... · 12.3 tok/s");
   assert.equal(prefillLine(null), "Prefilling...");
   for (const line of [full, prefillLine({ percent: 0, rate: null, etaMs: null })]) {
@@ -75,15 +101,23 @@ test("prefill line: narrow width drops ETA first, then shortens the bar", () => 
   assert.ok(noEta.includes("40%"));
   // Narrower: bar shortens, phase and percentage survive.
   const narrow = prefillLine(display, 28);
-  assert.equal(narrow, "Prefilling... " + "██░░░░" + "  40%");
+  assert.equal(narrow, "Prefilling... " + "▬▬────" + "  40%");
   assert.ok(narrow.length <= 28);
   assert.ok(narrow.startsWith("Prefilling..."));
   assert.ok(narrow.includes("40%"));
   assert.ok(!narrow.includes("30s"));
   // Below the minimum (phase + tiny bar + percent), the minimum line is kept.
   const tiny = prefillLine(display, 13);
-  assert.equal(tiny, "Prefilling... " + "██░░░░" + "  40%");
+  assert.equal(tiny, "Prefilling... " + "▬▬────" + "  40%");
   assert.ok(tiny.length <= 30);
+});
+
+test("prefillLine renders ribbon by default and classic on request", () => {
+  const bar40 = (f: string, e: string) => f.repeat(8) + e.repeat(12);
+  assert.equal(prefillLine({ percent: 40, rate: null, etaMs: null }),
+    "Prefilling... " + bar40("▬", "─") + "  40%");
+  assert.equal(prefillLine({ percent: 40, rate: null, etaMs: null }, Number.MAX_SAFE_INTEGER, "classic"),
+    "Prefilling... " + bar40("█", "░") + "  40%");
 });
 
 test("generation line: approximate with ≈, exact without, rate segment optional", () => {
