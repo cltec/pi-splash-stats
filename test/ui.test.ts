@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { COALESCE_MS, UiController, WIDGET_KEY } from "../src/ui.ts";
+import { COALESCE_MS, SUMMARY_ALIGN_COLS, UiController, WIDGET_KEY } from "../src/ui.ts";
 
 function makeUi() {
   const calls: { method: string; args: unknown[] }[] = [];
@@ -31,6 +31,9 @@ function widgetText(content: unknown, width = 120, theme?: FakeTheme): string[] 
   return typeof content === "function" ? (content as WidgetFactory)(undefined, theme).render(width) : content as string[] | undefined;
 }
 
+/** Summary widget lines align under Pi's status-line chrome ("── <spinner> "). */
+const aligned = (line: string): string => " ".repeat(SUMMARY_ALIGN_COLS) + line;
+
 test("identical lines are rendered once (dedupe)", async () => {
   const { adapter, calls } = makeUi();
   const controller = new UiController(adapter);
@@ -39,7 +42,7 @@ test("identical lines are rendered once (dedupe)", async () => {
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "widget");
   assert.equal(calls[0].args[0], WIDGET_KEY);
-  assert.deepEqual(widgetText(calls[0].args[1]), ["Generating... ≈6 tok"]);
+  assert.deepEqual(widgetText(calls[0].args[1]), [aligned("Generating... ≈6 tok")]);
   controller.dispose();
 });
 
@@ -64,12 +67,12 @@ test("generation phase coalesces same-phase updates after the immediate transiti
   // remaining four same-phase lines are still coalesced (SPEC 10.3).
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "widget");
-  assert.deepEqual(widgetText(calls[0].args[1]), ["Generating... ≈0 tok"]);
+  assert.deepEqual(widgetText(calls[0].args[1]), [aligned("Generating... ≈0 tok")]);
   await sleep(COALESCE_MS + 30);
   // Exactly one further coalesced render of the last line within the window.
   assert.equal(calls.length, 2);
   assert.equal(calls[1].method, "widget");
-  assert.deepEqual(widgetText(calls[1].args[1]), ["Generating... ≈4 tok"]);
+  assert.deepEqual(widgetText(calls[1].args[1]), [aligned("Generating... ≈4 tok")]);
   controller.dispose();
 });
 
@@ -121,7 +124,7 @@ test("phase change restores the working message immediately and renders the widg
   assert.equal(calls.length, 3);
   assert.deepEqual(calls[1], { method: "working", args: [undefined] });
   assert.equal(calls[2].method, "widget");
-  assert.deepEqual(widgetText(calls[2].args[1]), ["Generating... ≈2 tok"]);
+  assert.deepEqual(widgetText(calls[2].args[1]), [aligned("Generating... ≈2 tok")]);
   controller.dispose();
 });
 
@@ -133,9 +136,9 @@ test("widget lines carry the muted theme token; the working message stays unstyl
   const content = calls[0].args[1];
   assert.equal(typeof content, "function", "widget content is a themed factory");
   const themed: FakeTheme = { fg: (token, text) => `<${token}>${text}</${token}>` };
-  assert.deepEqual(widgetText(content, 120, themed), ["<muted>63.7 tok/s · ≈456 tok</muted>"]);
+  assert.deepEqual(widgetText(content, 120, themed), [aligned("<muted>63.7 tok/s · ≈456 tok</muted>")]);
   // Without a theme (fakes, degraded host) the raw line survives.
-  assert.deepEqual(widgetText(content), ["63.7 tok/s · ≈456 tok"]);
+  assert.deepEqual(widgetText(content), [aligned("63.7 tok/s · ≈456 tok")]);
   // The chat working-message surface is never themed by this extension.
   controller.showPrefill("Prefilling... 50%");
   await sleep(COALESCE_MS + 30);

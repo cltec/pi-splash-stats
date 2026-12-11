@@ -21,6 +21,9 @@ export interface WidgetComponent {
   invalidate(): void;
 }
 
+/** Columns of Pi's status-line chrome ("── <spinner> "); summary stats align under it. */
+export const SUMMARY_ALIGN_COLS = 5;
+
 /** Minimal structural view of the host theme token API (no host import needed). */
 export interface WidgetTheme {
   fg(token: string, text: string): string;
@@ -201,7 +204,15 @@ export class UiController {
           // Stateless: reformat for every supplied width, including terminal resize.
           render: (width: number) => {
             try {
-              return [styleWidgetLine(theme, renderAtWidth ? renderAtWidth(width) : line)];
+              const text = renderAtWidth ? renderAtWidth(width) : line;
+              const styled = styleWidgetLine(theme, text);
+              // Align with Pi's status-line message column ("── <spinner> " = 5 cols)
+              // so summary-phase stats sit directly above their phase label; when
+              // the terminal is too narrow for the indent, keep the raw line.
+              const indented = width >= text.length + SUMMARY_ALIGN_COLS
+                ? " ".repeat(SUMMARY_ALIGN_COLS) + styled
+                : styled;
+              return [indented];
             } catch {
               this.widgetDisabled = true;
               return [];
