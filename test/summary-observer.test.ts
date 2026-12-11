@@ -47,7 +47,7 @@ function makePi() {
   };
 }
 
-function makeCtx(mode: string, model?: object) {
+function makeCtx(mode: string, model?: object, widgetWidth = 120) {
   const uiCalls: unknown[][] = [];
   const ctx = {
     mode,
@@ -58,7 +58,7 @@ function makeCtx(mode: string, model?: object) {
         uiCalls.push(["working", message]);
       },
       setWidget(key: string, value?: string[] | (() => { render(width: number): string[] })) {
-        const content = typeof value === "function" ? value().render(120) : value;
+        const content = typeof value === "function" ? value().render(widgetWidth) : value;
         uiCalls.push(["widget", key, content]);
       },
     },
@@ -202,6 +202,30 @@ test("compaction journey: summary stats render in the above-editor widget, worki
   } finally {
     if (savedBarType === undefined) delete process.env.PI_SPLASHSTATS_BAR_TYPE;
     else process.env.PI_SPLASHSTATS_BAR_TYPE = savedBarType;
+  }
+});
+
+test("narrow compaction widget keeps the prefill percentage instead of clipping the bar", async () => {
+  const fetch = summaryFetch(MODELS_OK, SUMMARY_FRAMES);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fetch.impl;
+  const pi = makePi();
+  extension(pi.api);
+  const { ctx, uiCalls } = makeCtx("tui", { ...SPLASH_MODEL }, 8);
+  try {
+    await pi.emit("session_start", { reason: "startup" }, ctx);
+    await pi.emit("session_before_compact", { reason: "manual" }, ctx);
+    const response = await globalThis.fetch(SUMMARY_URL, {
+      method: "POST",
+      body: JSON.stringify({ model: "verify-model", stream: true, messages: [] }),
+    });
+    await response.text();
+    const lines = widgetLines(uiCalls);
+    assert.ok(lines.some((line) => line?.trim() === "50%"), JSON.stringify(lines));
+    assert.ok(lines.every((line) => line === undefined || line.length <= 8), JSON.stringify(lines));
+  } finally {
+    await pi.emit("session_shutdown", {}, ctx);
+    globalThis.fetch = realFetch;
   }
 });
 

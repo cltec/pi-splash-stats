@@ -3,6 +3,12 @@
 Notable changes to this project. Entries are grouped by release; the latest is listed first.
 This repository follows [Keep a Changelog](https://keepachangelog.com/) for entry style.
 
+## [0.4.1]
+
+### Fixed
+
+- Compaction and branch-summary widgets now fit narrow terminals, shrinking or dropping the frame before clipping stats text.
+
 ## [0.4.0]
 
 ### Changed

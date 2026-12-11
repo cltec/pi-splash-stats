@@ -30,20 +30,25 @@ export interface WidgetTheme {
 }
 
 /**
- * Frame one summary stats line as an ASCII box whose edges span the underlying
- * Pi status message (issue #10): left edge at the message column, right edge
- * at the message end (`innerMin` = label length - 2), inner text padded to
- * fill. Pi's own dash line below closes the box visually. Narrow widths shed
- * the frame progressively: top border, then sides, then the indent.
+ * Align the summary box to Pi's status message when there is room. As the
+ * terminal narrows, shrink the box, then drop the frame and indentation
+ * before clipping the stats themselves. Summary formatters emit only
+ * single-column glyphs, so string lengths are terminal columns here.
  */
 export function frameSummaryLines(text: string, width: number, innerMin = 0): string[] {
+  if (width <= 0) return [];
   const pad = " ".repeat(SUMMARY_ALIGN_COLS);
-  const inner = Math.max(text.length + 2, innerMin);
-  const sides = pad + "│ " + text + " ".repeat(inner - 1 - text.length) + "│";
-  if (width >= inner + SUMMARY_ALIGN_COLS) return [pad + "┌" + "─".repeat(inner) + "┐", sides];
-  if (width >= inner + 2) return [sides];
-  if (width >= text.length + 1) return [" ".repeat(SUMMARY_ALIGN_COLS) + text];
-  return [text];
+  const maxInner = width - SUMMARY_ALIGN_COLS - 2; // left and right borders
+  const minInner = text.length + 2; // one space on each side of the text
+  if (maxInner >= minInner) {
+    const inner = Math.min(maxInner, Math.max(minInner, innerMin));
+    return [
+      pad + "┌" + "─".repeat(inner) + "┐",
+      pad + "│ " + text + " ".repeat(inner - 1 - text.length) + "│",
+    ];
+  }
+  if (width >= SUMMARY_ALIGN_COLS + text.length) return [pad + text];
+  return [text.slice(0, width)];
 }
 
 /** Widget lines render muted so they sit quietly against Pi's framed UI. */
@@ -141,7 +146,7 @@ export class UiController {
    * clears everything). Used for compaction/branch phases, where Pi's own
    * spinner occupies the working message and must not be touched (SPEC 8.1).
    */
-  showPrefillWidget(line: string | null): void {
+  showPrefillWidget(line: string | null, renderAtWidth?: (width: number) => string): void {
     if (this.disposed) return;
     if (line === null) {
       this.clearAll();
@@ -149,7 +154,7 @@ export class UiController {
     }
     if (this.widgetDisabled || line === this.lastWidget) return;
     this.phase = "prefill";
-    this.schedule({ phase: "prefill", line, target: "widget" }, false);
+    this.schedule({ phase: "prefill", line, target: "widget", renderAtWidth }, false);
   }
 
   /**

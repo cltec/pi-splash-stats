@@ -148,7 +148,6 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
     const ui = state.ui;
     if (!ui) return false;
     const nowMs = now();
-    const showPrefill = (line: string | null): void => (widgetSurface ? ui.showPrefillWidget(line) : ui.showPrefill(line));
     // Chat renders the full line in Pi's working message — Pi does not reformat
     // working-message content for terminal width — so no width callback is
     // threaded. Summaries render through the above-editor widget, which
@@ -166,8 +165,12 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
           request.prefillSnap = snap;
           // Summary phases drop the phase prefix, ETA, and rate (issue #10);
           // an empty trimmed line hides the widget instead of showing a blank row.
-          const line = widgetSurface ? summaryPrefillLine(snap, undefined, barType) : prefillLine(snap, undefined, barType);
-          showPrefill(line === "" ? null : line);
+          if (widgetSurface) {
+            const line = summaryPrefillLine(snap, undefined, barType);
+            ui.showPrefillWidget(line === "" ? null : line, width => summaryPrefillLine(snap, width, barType));
+          } else {
+            ui.showPrefill(prefillLine(snap, undefined, barType));
+          }
         }
       }
     }

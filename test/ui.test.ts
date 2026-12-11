@@ -31,9 +31,6 @@ function widgetText(content: unknown, width = 120, theme?: FakeTheme): string[] 
   return typeof content === "function" ? (content as WidgetFactory)(undefined, theme).render(width) : content as string[] | undefined;
 }
 
-/** Summary widget lines align under Pi's status-line chrome ("── <spinner> "). */
-const aligned = (line: string): string => " ".repeat(SUMMARY_ALIGN_COLS) + line;
-
 /** Framed summary geometry (Option A): box edges span the underlying Pi
  *  message; left edge at the message column, inner text padded to fill. */
 const framed = (line: string, innerMin = 0): string[] => {
@@ -137,18 +134,21 @@ test("phase change restores the working message immediately and renders the widg
   controller.dispose();
 });
 
-test("summary widget lines shed the frame progressively on narrow widths", () => {
+test("summary widget fits the frame and falls back to clipped text on resize", () => {
   const { adapter, calls } = makeUi();
-  const controller = new UiController(adapter);
+  const controller = new UiController(adapter, { innerWidth: () => 35 });
   controller.showGeneration("≈5 tok");
-  const wide = widgetText(calls[calls.length - 1].args[1], 120);
-  assert.deepEqual(wide, framed("≈5 tok"), "full frame when it fits");
-  const medium = widgetText(calls[calls.length - 1].args[1], 11);
-  assert.deepEqual(medium, ["     │ ≈5 tok │"], "pipe sides without the top border");
-  const tight = widgetText(calls[calls.length - 1].args[1], 8);
-  assert.deepEqual(tight, [aligned("≈5 tok")], "indented line only");
-  const cramped = widgetText(calls[calls.length - 1].args[1], 4);
-  assert.deepEqual(cramped, ["≈5 tok"], "raw line below the alignment floor");
+  const content = calls.at(-1)?.args[1];
+  assert.deepEqual(widgetText(content, 42), framed("≈5 tok", 35), "full frame at exact fit");
+  const reduced = widgetText(content, 40);
+  assert.deepEqual(reduced?.map((line) => line.length), [40, 40], "both frame rows fit after shrinking");
+  assert.match(reduced![1], /│ ≈5 tok +│$/);
+  assert.deepEqual(widgetText(content, 15), ["     ┌────────┐", "     │ ≈5 tok │"], "smallest framed layout");
+  assert.deepEqual(widgetText(content, 14), ["     ≈5 tok"], "drop the frame before the indent");
+  assert.deepEqual(widgetText(content, 10), ["≈5 tok"], "drop the indent before clipping text");
+  assert.deepEqual(widgetText(content, 4), ["≈5 t"], "clip text as a last resort");
+  assert.deepEqual(widgetText(content, 0), [], "no row when there is no space");
+  assert.deepEqual(widgetText(content, 42), framed("≈5 tok", 35), "restore original box when width returns");
   controller.dispose();
 });
 

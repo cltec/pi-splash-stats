@@ -111,6 +111,8 @@ flowchart TB
    stream, and feeds the same `RequestState`. See [ADR 0002](adr/0002-transport-coverage.md).
 4. **Render (TUI only).** The `UiController` owns a working message and a widget, keyed to the
    extension, and renders the formatted line. Rendering happens only when `ctx.mode === "tui"`.
+   Summary widgets use the width Pi supplies on each render. They shorten the prefill bar or omit the
+   generation rate when needed, and drop decoration before clipping the stats text.
 
 ## Live generation estimate
 
