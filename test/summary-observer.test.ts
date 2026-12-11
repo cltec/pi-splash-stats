@@ -125,50 +125,67 @@ test("registers the summary lifecycle listeners in addition to the chat ones", (
 });
 
 test("compaction journey: summary stats render in the above-editor widget, working message untouched", async () => {
-  const fetch = summaryFetch(MODELS_OK, SUMMARY_FRAMES);
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = fetch.impl;
+  const savedBarType = process.env.PI_SPLASHSTATS_BAR_TYPE;
   try {
-    const pi = makePi();
-    extension(pi.api);
-    const { ctx, uiCalls } = makeCtx("tui", { ...SPLASH_MODEL });
-    await pi.emit("session_start", { reason: "startup" }, ctx);
-    await tick();
+    // Ribbon by default; classic when PI_SPLASHSTATS_BAR_TYPE=0. The env var
+    // is read once at extension load, so it must be set before extension().
+    for (const [value, filled, empty] of [
+      [undefined, "▬", "─"],
+      ["0", "█", "░"],
+    ] as const) {
+      if (value === undefined) delete process.env.PI_SPLASHSTATS_BAR_TYPE;
+      else process.env.PI_SPLASHSTATS_BAR_TYPE = value;
+      const fetch = summaryFetch(MODELS_OK, SUMMARY_FRAMES);
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = fetch.impl;
+      try {
+        const pi = makePi();
+        extension(pi.api);
+        const { ctx, uiCalls } = makeCtx("tui", { ...SPLASH_MODEL });
+        await pi.emit("session_start", { reason: "startup" }, ctx);
+        await tick();
 
-    // Compaction begins; the phase gates the observer.
-    await pi.emit("session_before_compact", { reason: "manual" }, ctx);
+        // Compaction begins; the phase gates the observer.
+        await pi.emit("session_before_compact", { reason: "manual" }, ctx);
 
-    // The summary request goes through the global fetch (observed by the extension).
-    const response = await globalThis.fetch(SUMMARY_URL, {
-      method: "POST",
-      body: JSON.stringify({ model: "verify-model", stream: true, messages: [] }),
-    });
-    await response.text(); // drain: drives the observer's SSE parsing
-    await settle();
+        // The summary request goes through the global fetch (observed by the extension).
+        const response = await globalThis.fetch(SUMMARY_URL, {
+          method: "POST",
+          body: JSON.stringify({ model: "verify-model", stream: true, messages: [] }),
+        });
+        await response.text(); // drain: drives the observer's SSE parsing
+        await settle();
 
-    // The summary body was enriched.
-    const summaryCall = fetch.calls.find((c) => c.url === SUMMARY_URL);
-    assert.ok(summaryCall, "summary request reached the backend");
-    const sent = JSON.parse(summaryCall.init.body);
-    assert.equal(sent.return_progress, true);
-    assert.equal(sent.stream_options.include_usage, true);
-    assert.equal(sent.model, "verify-model");
+        // The summary body was enriched.
+        const summaryCall = fetch.calls.find((c) => c.url === SUMMARY_URL);
+        assert.ok(summaryCall, "summary request reached the backend");
+        const sent = JSON.parse(summaryCall.init.body);
+        assert.equal(sent.return_progress, true);
+        assert.equal(sent.stream_options.include_usage, true);
+        assert.equal(sent.model, "verify-model");
 
-    // Prefill + generation rendered in the WIDGET (SPEC 8.1).
-    const lines = widgetLines(uiCalls);
-    assert.ok(lines.some((l) => l?.includes("Prefilling") && l.includes("50%")), JSON.stringify(lines));
-    assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
-    // The widget is cleared once the summary finalizes.
-    assert.equal(lines[lines.length - 1], undefined, "widget cleared after the final chunk");
-    // Pi's compaction spinner owns the working message; we never touched it.
-    assert.ok(!uiCalls.some((c) => c[0] === "working"), "working message untouched for a summary");
+        // Prefill + generation rendered in the WIDGET (SPEC 8.1), with the
+        // bar style selected by PI_SPLASHSTATS_BAR_TYPE.
+        const lines = widgetLines(uiCalls);
+        const bar = filled.repeat(10) + empty.repeat(10);
+        assert.ok(lines.some((l) => l?.includes("Prefilling") && l.includes("50%") && l.includes(bar)), JSON.stringify(lines));
+        assert.ok(lines.some((l) => l?.includes("Working")), JSON.stringify(lines));
+        // The widget is cleared once the summary finalizes.
+        assert.equal(lines[lines.length - 1], undefined, "widget cleared after the final chunk");
+        // Pi's compaction spinner owns the working message; we never touched it.
+        assert.ok(!uiCalls.some((c) => c[0] === "working"), "working message untouched for a summary");
 
-    // Compaction completes: the phase resets (the UI was already cleared).
-    const before = uiCalls.length;
-    await pi.emit("session_compact", { fromExtension: false, reason: "manual" }, ctx);
-    assert.equal(uiCalls.length, before, "session_compact is a no-op once the summary finalized");
+        // Compaction completes: the phase resets (the UI was already cleared).
+        const before = uiCalls.length;
+        await pi.emit("session_compact", { fromExtension: false, reason: "manual" }, ctx);
+        assert.equal(uiCalls.length, before, "session_compact is a no-op once the summary finalized");
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    }
   } finally {
-    globalThis.fetch = realFetch;
+    if (savedBarType === undefined) delete process.env.PI_SPLASHSTATS_BAR_TYPE;
+    else process.env.PI_SPLASHSTATS_BAR_TYPE = savedBarType;
   }
 });
 

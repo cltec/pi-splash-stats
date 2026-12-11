@@ -562,3 +562,86 @@ test("turn_end/agent_settled safety net does not clear a newer active request", 
     globalThis.fetch = realFetch;
   }
 });
+
+// ---------------------------------------------------------------------------
+// Bar-style selection via PI_SPLASHSTATS_BAR_TYPE (read once at extension load)
+// ---------------------------------------------------------------------------
+
+const BAR_TYPE_ENV = "PI_SPLASHSTATS_BAR_TYPE";
+
+function setBarTypeEnv(value: string | undefined): void {
+  if (value === undefined) delete process.env[BAR_TYPE_ENV];
+  else process.env[BAR_TYPE_ENV] = value;
+}
+
+test("PI_SPLASHSTATS_BAR_TYPE selects the prefill bar style (ribbon default)", async () => {
+  const saved = process.env[BAR_TYPE_ENV];
+  const fetch = modelsFetch(MODELS_OK);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fetch.impl;
+  try {
+    for (const [value, filled, empty] of [
+      [undefined, "▬", "─"],
+      ["1", "▬", "─"],
+      ["0", "█", "░"],
+      ["bogus", "▬", "─"],
+    ] as const) {
+      setBarTypeEnv(value);
+      const { api: pi, emit } = makePi();
+      const { ctx, uiCalls } = makeCtx("tui", { ...SPLASH_MODEL });
+      extension(pi); // reads the env var once here
+      await emit("session_start", { reason: "startup" }, ctx);
+      await tick();
+      await emit("before_provider_request", { payload: { model: "verify-model", messages: [], stream: true } }, ctx);
+      // One 50% prefill sample: (50 - 0) / (100 - 0).
+      await emit("provider_stream_event", prefillChunk(100, 0, 50), ctx);
+      await settle();
+      const bar = filled.repeat(10) + empty.repeat(10);
+      const lines = uiCalls.filter((c) => c[0] === "working" && typeof c[1] === "string").map((c) => c[1] as string);
+      assert.ok(lines.some((l) => l.includes(bar)), `env=${value}: expected bar ${JSON.stringify(bar)} in ${JSON.stringify(lines)}`);
+      const otherFilled = filled === "█" ? "▬" : "█";
+      assert.ok(!lines.some((l) => l.includes(otherFilled)), `env=${value}: opposite style leaked into ${JSON.stringify(lines)}`);
+      if (value === "0") {
+        // The value is read once at load, NOT per request: mutating the env
+        // var mid-session must not change the rendered style.
+        setBarTypeEnv(undefined);
+        await emit("provider_stream_event", prefillChunk(100, 0, 75), ctx);
+        await settle();
+        const afterLines = uiCalls.filter((c) => c[0] === "working" && typeof c[1] === "string").map((c) => c[1] as string);
+        assert.ok(afterLines.some((l) => l.includes("█".repeat(15) + "░".repeat(5))), `classic style must persist mid-session: ${JSON.stringify(afterLines)}`);
+        assert.ok(!afterLines.some((l) => l.includes("▬")), "style must not change mid-session");
+      }
+    }
+  } finally {
+    setBarTypeEnv(saved);
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("non-TUI mode with PI_SPLASHSTATS_BAR_TYPE set stays silent (SPEC 8.4)", async () => {
+  const saved = process.env[BAR_TYPE_ENV];
+  const fetch = modelsFetch(MODELS_OK);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fetch.impl;
+  try {
+    setBarTypeEnv("0");
+    for (const mode of ["rpc", "print", "json"]) {
+      const pi = makePi();
+      extension(pi.api);
+      const { ctx, uiCalls } = makeCtx(mode, { ...SPLASH_MODEL });
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      await tick();
+      const payload = { model: "verify-model", messages: [], stream: true };
+      const result = await pi.emit("before_provider_request", { payload }, ctx);
+      assert.equal(result, undefined, `mode ${mode}: payload must pass through unchanged`);
+      assert.equal(payload.return_progress, undefined);
+      await pi.emit("provider_stream_event", prefillChunk(100, 0, 50), ctx);
+      await settle();
+      assert.deepEqual(uiCalls, [], `mode ${mode}: no UI with the env var set`);
+    }
+    assert.equal(fetch.calls.length, 0, "no discovery in non-TUI modes");
+  } finally {
+    setBarTypeEnv(saved);
+    globalThis.fetch = realFetch;
+  }
+});

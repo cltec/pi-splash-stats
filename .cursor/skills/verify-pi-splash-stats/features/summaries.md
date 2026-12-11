@@ -27,7 +27,7 @@ for chat.
 Latest passing runs (loopback fixture, real Pi 1.5.2 PTY):
 
 - `run compact` → **PASS** — evidence `20261120T233705-5fdffba5`: the gated prefill snapshot shows
-  the above-editor stats (`Prefilling... ██████████░░░░░░░░░░  50% · 2s · 20.0 tok/s`) with Pi's
+  the above-editor 20-cell prefill stats line (phase, percentage, elapsed time, rate) with Pi's
   `Compacting context...` spinner preserved; the gated generation snapshot shows
   `Generating... ≈5 tok`; the settled idle clears both the stats and the spinner.
 - `run tree` → **PASS** — evidence `20261120T233716-ea6c97c2`: the same gated summary assertions
@@ -36,6 +36,10 @@ Latest passing runs (loopback fixture, real Pi 1.5.2 PTY):
 - `run tree-negative` → **PASS** — evidence `20261120T233727-261e8d26`: "No summary" navigates
   instantly, issues **no** inference request, shows no stats, and the post-navigation chat turn
   works.
+
+Current-format example of the gated prefill stats line (ribbon style, the default):
+
+`Prefilling... ▬▬▬▬▬▬▬▬▬▬──────────  50% · 2s · 20.0 tok/s`
 
 ## Manual driving
 

@@ -59,7 +59,7 @@ def dump(path, value):
 
 def clean_env(scratch):
     # Never inherit credentials, proxies, NODE_OPTIONS, or the parent Pi session.
-    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"),
             "XDG_CONFIG_HOME": str(scratch / "home/.config"),
             "XDG_CACHE_HOME": str(scratch / "home/.cache"),
@@ -68,6 +68,12 @@ def clean_env(scratch):
             "PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1", "PI_TELEMETRY": "0",
             "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
             "PI_IMAGE_PROTOCOL": "none", "PI_PROGRAM_STATUS": "0"}
+    # Plain pass-through of the one known cosmetic variable: forward only when the
+    # parent process set it, with no defaulting, so an unset parent stays unset.
+    bar = os.environ.get("PI_SPLASHSTATS_BAR_TYPE")
+    if bar is not None:
+        env["PI_SPLASHSTATS_BAR_TYPE"] = bar
+    return env
 
 
 def version(binary, env, cwd):
