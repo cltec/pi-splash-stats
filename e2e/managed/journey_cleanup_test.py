@@ -136,6 +136,43 @@ class ColdCleanupTest(unittest.TestCase):
         self.assertTrue(journey.CLEANUP["cold:cold-same"]["verified_gone"])
         self.assertIsNone(journey._find_owned_daemon(entry, str(self.man)))
 
+    def test_failed_scan_cannot_authorize_cleanup(self):
+        entry = self._entry(); entry["env"]["FAKE_STOP_OK_ON"] = "999"
+        orig = journey._ps_rows
+        def boom():
+            raise journey._ScanUnknown("ps failed")
+        journey._ps_rows = boom
+        self.addCleanup(setattr, journey, "_ps_rows", orig)
+        signaled = []
+        self.assertFalse(journey.cleanup_cold_namespace(entry, str(self.man),
+            signal_fn=lambda pid, sig: signaled.append(pid)))
+        self.assertEqual(signaled, [])
+        self.assertFalse(entry.get("_cleaned"))
+        self.assertFalse(journey.CLEANUP["cold:cold-same"]["verified_gone"])
+
+    def test_unknown_cwd_cannot_authorize_cleanup(self):
+        import time
+        parent = self._start_daemon()
+        try:
+            entry = self._entry(f"http://127.0.0.1:{self.port}")
+            for _ in range(40):
+                journey._capture_daemon_identity(entry, str(self.man))
+                if entry.get("daemon_identity"): break
+                time.sleep(0.1)
+            self.assertIn("daemon_identity", entry)
+            orig = journey._proc_cwd
+            journey._proc_cwd = lambda pid: None
+            self.addCleanup(setattr, journey, "_proc_cwd", orig)
+            with self.assertRaises(journey._ScanUnknown):
+                journey._find_owned_daemon(entry, str(self.man))
+            signaled = []
+            self.assertFalse(journey.cleanup_cold_namespace(entry, str(self.man),
+                signal_fn=lambda pid, sig: signaled.append(pid)))
+            self.assertEqual(signaled, [])
+            self.assertFalse(entry.get("_cleaned"))
+        finally:
+            if parent.poll() is None: parent.kill(); parent.wait(timeout=3)
+
     def test_unknown_origin_not_proven_by_descriptor_absence(self):
         entry = self._entry(origin=None)  # descriptor absent, status would say stopped
         self.assertFalse(journey.cleanup_cold_namespace(entry, str(self.man)))

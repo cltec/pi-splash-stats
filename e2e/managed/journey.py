@@ -444,10 +444,14 @@ def _proc_info(pid):
         return {"birth": " ".join(parts[:5]), "command": parts[5] if len(parts) > 5 else ""}
     except Exception: return None
 
+class _ScanUnknown(Exception):
+    """Process scan could not be proven complete; absence must not be inferred."""
+
 def _ps_rows():
     try:
         r = subprocess.run(["ps", "-eo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5)
-    except Exception: return []
+    except Exception as exc: raise _ScanUnknown("ps failed") from exc
+    if r.returncode != 0: raise _ScanUnknown("ps rc=%s" % r.returncode)
     rows = []
     for line in r.stdout.splitlines():
         parts = line.split(None, 2)
@@ -489,17 +493,21 @@ def _find_owned_daemon(entry, splash_man):
     is built once per run into a unique temp dir, so argv+work identifies
     this namespace's detached daemon even after its launcher exited."""
     work = os.path.realpath(entry["work"]) if entry.get("work") else None
-    if not work: return None
+    if not work: raise _ScanUnknown("no work")
     for pid, _ppid, cmd in _ps_rows():
         if pid in owned_pids or not _is_serve_cmd(cmd, splash_man): continue
-        if _proc_cwd(pid) == work:
+        cwd = _proc_cwd(pid)
+        if cwd is None: raise _ScanUnknown("candidate cwd unresolved")
+        if cwd == work:
             info = _proc_info(pid)
-            if info: return {"pid": pid, "birth": info["birth"], "command": info["command"], "cwd": work}
+            if info is None: raise _ScanUnknown("candidate vanished mid-check")
+            return {"pid": pid, "birth": info["birth"], "command": info["command"], "cwd": work}
     return None
 
 def _capture_daemon_identity(entry, splash_man, roots=None):
     # Roots/ancestry deliberately unused: ownership comes from argv+cwd.
-    ident = _find_owned_daemon(entry, splash_man)
+    try: ident = _find_owned_daemon(entry, splash_man)
+    except _ScanUnknown: ident = None
     if ident: entry["daemon_identity"] = ident
     try:
         d = json.loads(Path(entry["desc"]).read_text())
@@ -564,7 +572,8 @@ def cleanup_cold_namespace(entry, splash_man, signal_fn=None):
     # captured ancestry/descriptor identity, then re-verify before signals.
     for _ in range(10):
         if not entry.get("daemon_identity"):
-            entry["daemon_identity"] = _find_owned_daemon(entry, splash_man)
+            try: entry["daemon_identity"] = _find_owned_daemon(entry, splash_man)
+            except _ScanUnknown: entry["daemon_identity"] = None
         if entry.get("daemon_identity"): break
         time.sleep(0.2)
     if _identity_still_valid(entry, splash_man):
@@ -583,7 +592,9 @@ def cleanup_cold_namespace(entry, splash_man, signal_fn=None):
         # prove via status; known-origin cases must pass _cold_gone.
         if not entry.get("origin") and not Path(entry["desc"]).exists():
             for _ in range(5):
-                if _find_owned_daemon(entry, splash_man) is None:
+                try: absent = _find_owned_daemon(entry, splash_man) is None
+                except _ScanUnknown: absent = False
+                if absent:
                     entry["_cleaned"] = True; rec["verified_gone"] = True; return True
                 time.sleep(0.2)
     rec["verified_gone"] = False
