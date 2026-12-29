@@ -42,7 +42,7 @@ This extension is inspired by [pi-llama-cpp-stats](https://www.npmjs.com/package
 
 ```bash
 
-# From npm (only after publishing is explicitly enabled)
+# From npm 
 pi install npm:@cltec/pi-splash-stats
 
 # From Git
@@ -55,8 +55,6 @@ pi install /absolute/path/to/pi-splash-stats
 
 For one run without changing Pi settings, use `pi -e /path/to/pi-splash-stats`.
 
-The manifest sets `"private": false`, but publication still requires the explicit repository
-gate. The `npm:` form requires a published version; see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Requirements and compatibility
 
