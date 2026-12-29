@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -495,51 +496,52 @@ func (b *Backend) WarmModel(ctx context.Context, canonicalID string) error {
 	return nil
 }
 
-// PassiveActiveRequests observes the native engine's active_requests count for
-// canonicalID from its passive /status document — a fresh observation for the
-// drain decision that never loads anything and never uses tagged routes.
-// Returns (count, true) when observed; (-1, false) when the count is unknown
-// (missing key, unreachable status, or malformed document).
-func (b *Backend) PassiveActiveRequests(ctx context.Context, canonicalID string) (int, bool) {
-	if !canonicalIDPattern.MatchString(canonicalID) {
-		return -1, false
-	}
+// NativeDrainState passively observes the native engine behind the
+// authenticated /running list — a fresh observation for the drain decision
+// that never loads anything and never uses tagged routes. It inspects EVERY
+// live model the backend reports, regardless of any cached ready ID: a failed
+// or skipped warm-up can leave the engine running with no ready model known to
+// the manager. Returns (idle, known); known=false means the observation could
+// not be completed safely (unreachable /running, missing or invalid proxy
+// target, unreachable/malformed status, missing/fractional/negative work
+// count) and the caller must fail closed. An empty successful /running list is
+// safely idle; every reported model must positively show zero work.
+func (b *Backend) NativeDrainState(ctx context.Context) (idle bool, known bool) {
 	entries, err := b.Running(ctx)
 	if err != nil {
-		return -1, false
+		return false, false
 	}
-	var proxy string
-	found := false
+	if len(entries) == 0 {
+		return true, true
+	}
 	for _, e := range entries {
-		if e.Model == canonicalID {
-			found = true
-			proxy = e.Proxy
-			break
+		if e.Proxy == "" {
+			return false, false
+		}
+		if err := ValidateOrigin(e.Proxy); err != nil {
+			return false, false
+		}
+		code, data, err := b.getAnon(ctx, strings.TrimRight(e.Proxy, "/")+"/status")
+		if err != nil || code != 200 {
+			return false, false
+		}
+		var status map[string]any
+		if err := json.Unmarshal(data, &status); err != nil {
+			return false, false
+		}
+		v, ok := status["active_requests"]
+		if !ok {
+			return false, false
+		}
+		f, ok := v.(float64)
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f != math.Trunc(f) {
+			return false, false
+		}
+		if f > 0 {
+			return false, true // known and busy
 		}
 	}
-	if !found || proxy == "" {
-		// The engine is not running this model: no native work to drain.
-		return 0, true
-	}
-	if err := ValidateOrigin(proxy); err != nil {
-		return -1, false
-	}
-	code, data, err := b.getAnon(ctx, strings.TrimRight(proxy, "/")+"/status")
-	if err != nil || code != 200 {
-		return -1, false
-	}
-	var status map[string]any
-	if err := json.Unmarshal(data, &status); err != nil {
-		return -1, false
-	}
-	v, ok := status["active_requests"]
-	if !ok {
-		return -1, false
-	}
-	if f, ok := v.(float64); ok && f >= 0 {
-		return int(f), true
-	}
-	return -1, false
+	return true, true
 }
 
 // VerifyReadyModel confirms the exact ready identity of canonicalID against

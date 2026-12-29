@@ -1081,3 +1081,112 @@ func TestStopDeclinesWhenNativeCountUnknown(t *testing.T) {
 		t.Fatalf("shutdown error = %v, want a drain decline", err)
 	}
 }
+
+// TestStopDeclinesWhenNativeRunsUnverifiedWork proves shutdown observes the
+// native engine even when NO model was ever verified/ready: a skipped or failed
+// warm must not leave native work running unobserved.
+func TestStopDeclinesWhenNativeRunsUnverifiedWork(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 300 * time.Millisecond
+	// The native engine reports live work although the manager never warmed a
+	// model (no ready ID cached).
+	fb.mu.Lock()
+	fb.status["active_requests"] = float64(1)
+	fb.mu.Unlock()
+	t.Cleanup(func() {
+		fb.mu.Lock()
+		fb.status["active_requests"] = float64(0)
+		fb.mu.Unlock()
+	})
+	err := s.Shutdown(context.Background())
+	if err == nil {
+		t.Fatal("Shutdown succeeded while the native engine had unverified running work")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+}
+
+// TestStopDeclinesOnFractionalNativeCount proves a fractional active_requests
+// count is unknown (fail closed), never truncated toward idle.
+func TestStopDeclinesOnFractionalNativeCount(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 300 * time.Millisecond
+	fb.mu.Lock()
+	fb.status["active_requests"] = 0.5
+	fb.mu.Unlock()
+	t.Cleanup(func() {
+		fb.mu.Lock()
+		fb.status["active_requests"] = float64(0)
+		fb.mu.Unlock()
+	})
+	err := s.Shutdown(context.Background())
+	if err == nil {
+		t.Fatal("Shutdown accepted a fractional native work count as idle")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+}
+
+// TestStopDeclinesWhenNativeProxyMissing proves a /running entry without a
+// proxy target is unknown work, not idle: teardown requires a positive
+// observation for every live model.
+func TestStopDeclinesWhenNativeProxyMissing(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 300 * time.Millisecond
+	fb.mu.Lock()
+	fb.running[0]["proxy"] = ""
+	fb.mu.Unlock()
+	t.Cleanup(func() {
+		fb.mu.Lock()
+		fb.running[0]["proxy"] = fb.upstream.URL
+		fb.mu.Unlock()
+	})
+	err := s.Shutdown(context.Background())
+	if err == nil {
+		t.Fatal("Shutdown treated a missing native proxy target as idle")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+}
+
+// TestStopDeclinesWhenIdleObservedAfterDeadline proves the drain deadline is
+// checked before accepting an idle observation: a native status that answers
+// only after the bound must decline, not proceed.
+func TestStopDeclinesWhenIdleObservedAfterDeadline(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 100 * time.Millisecond
+	fb.mu.Lock()
+	fb.statusDelay = 250 * time.Millisecond
+	fb.mu.Unlock()
+	t.Cleanup(func() {
+		fb.mu.Lock()
+		fb.statusDelay = 0
+		fb.mu.Unlock()
+	})
+	err := s.Shutdown(context.Background())
+	if err == nil {
+		t.Fatal("Shutdown accepted an idle observation delivered after the drain deadline")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+}

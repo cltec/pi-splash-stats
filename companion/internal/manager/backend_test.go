@@ -161,16 +161,17 @@ func TestParseConfigCarriesUseModelNameAndRejectsUnknownModelKeys(t *testing.T) 
 // fakeBackend serves the authenticated llama-swap surface plus a passive
 // Splash-shaped upstream behind a proxy target, recording auth per request.
 type fakeBackend struct {
-	t        *testing.T
-	mu       sync.Mutex
-	requests []fakeRequest
-	server   *httptest.Server
-	upstream *httptest.Server
-	token    string
-	running  []map[string]any
-	status   map[string]any
-	catalog  map[string]any
-	chatBody string
+	t           *testing.T
+	mu          sync.Mutex
+	requests    []fakeRequest
+	server      *httptest.Server
+	upstream    *httptest.Server
+	token       string
+	running     []map[string]any
+	status      map[string]any
+	catalog     map[string]any
+	chatBody    string
+	statusDelay time.Duration
 }
 
 type fakeRequest struct {
@@ -223,7 +224,14 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		case "/ready":
 			writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
 		case "/status":
-			writeJSON(w, http.StatusOK, fb.status)
+			fb.mu.Lock()
+			delay := fb.statusDelay
+			status := fb.status
+			fb.mu.Unlock()
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			writeJSON(w, http.StatusOK, status)
 		case "/v1/models":
 			writeJSON(w, http.StatusOK, fb.catalog)
 		default:

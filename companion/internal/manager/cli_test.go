@@ -139,3 +139,92 @@ func TestCLIPiReuseEnforcesConfigMatchBeforeLaunch(t *testing.T) {
 		t.Fatal("pi launched despite a config mismatch")
 	}
 }
+
+// TestCLIStartWaitPathRejectsDifferentConfig exercises the spawn-then-poll
+// discovery path deterministically (no detached process): the invocation
+// initially sees no manager, a winner with a different recorded config appears
+// during polling, and the loser must refuse instead of silently accepting the
+// winner's manager.
+func TestCLIStartWaitPathRejectsDifferentConfig(t *testing.T) {
+	base := t.TempDir()
+	recorded := filepath.Join(base, "recorded.yaml")
+	home := filepath.Join(base, "home")
+	dir := filepath.Join(home, ".pi", "agent", "splash")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(dir, ActiveConfigFileName), []byte(recorded+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// This invocation requests a different config than the winner recorded.
+	t.Setenv(ConfigPathEnv, filepath.Join(base, "other.yaml"))
+
+	var calls int
+	winner := &managerHandle{Origin: "http://127.0.0.1:1", InstanceID: "winner-instance", Token: "fixture-token"}
+	liveManagerFn = func() *managerHandle {
+		calls++
+		if calls <= 1 {
+			return nil // entry sees no manager -> spawn path
+		}
+		return winner // polling discovers the winner
+	}
+	spawned := 0
+	spawnManagerFn = func() error { spawned++; return nil }
+	t.Cleanup(func() { liveManagerFn = nil; spawnManagerFn = nil })
+
+	code, out := captureCLI(t, "start")
+	if code != 1 || !strings.Contains(strings.ToLower(out), "config mismatch") {
+		t.Fatalf("start wait path with different config = %d %q", code, out)
+	}
+	if spawned != 1 {
+		t.Fatalf("spawn calls = %d, want 1", spawned)
+	}
+}
+
+// TestCLIPiWaitPathRejectsDifferentConfig proves `pi` rechecks the resolved
+// config after the poll discovered a winner: a mismatching request refuses
+// before any Pi launch (the stub records every launch).
+func TestCLIPiWaitPathRejectsDifferentConfig(t *testing.T) {
+	base := t.TempDir()
+	marker := filepath.Join(base, "pi-launched")
+	stub := filepath.Join(base, "stub-pi")
+	script := fmt.Sprintf("#!/bin/sh\ntouch '%s'\nexit 0\n", marker)
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPLASH_MAN_PI_BIN", stub)
+	recorded := filepath.Join(base, "recorded.yaml")
+	home := filepath.Join(base, "home")
+	dir := filepath.Join(home, ".pi", "agent", "splash")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(dir, ActiveConfigFileName), []byte(recorded+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(ConfigPathEnv, filepath.Join(base, "other.yaml"))
+
+	var calls int
+	winner := &managerHandle{Origin: "http://127.0.0.1:1", InstanceID: "winner-instance", Token: "fixture-token"}
+	// Entry check (cliPi) AND cliStart's own entry check both see no manager;
+	// only the poll loop discovers the winner — the exact wait/discovery path.
+	liveManagerFn = func() *managerHandle {
+		calls++
+		if calls <= 2 {
+			return nil
+		}
+		return winner
+	}
+	spawnManagerFn = func() error { return nil }
+	t.Cleanup(func() { liveManagerFn = nil; spawnManagerFn = nil })
+
+	code, out := captureCLI(t, "pi")
+	if code != 1 || !strings.Contains(strings.ToLower(out), "config mismatch") {
+		t.Fatalf("pi wait path with different config = %d %q", code, out)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("pi launched despite a config mismatch on the wait path")
+	}
+}

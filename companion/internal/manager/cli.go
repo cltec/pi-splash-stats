@@ -64,13 +64,19 @@ func cliStart() int {
 		fmt.Printf("reusing manager at %s (instance %s)\n", existing.Origin, shortID(existing.InstanceID))
 		return 0
 	}
-	if err := spawnDetachedServe(); err != nil {
+	if err := spawnManagerFn(); err != nil {
 		fmt.Fprintf(os.Stderr, "splash-man: cannot start manager: %v\n", err)
 		return 1
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if d := liveManager(); d != nil {
+			// Discovery may have found ANOTHER invocation's manager (concurrent
+			// start race): enforce the resolved-config match before accepting it.
+			if err := requireMatchingConfig(); err != nil {
+				fmt.Fprintf(os.Stderr, "splash-man: %v\n", err)
+				return 1
+			}
 			fmt.Printf("manager ready at %s (instance %s)\n", d.Origin, shortID(d.InstanceID))
 			return 0
 		}
@@ -151,8 +157,11 @@ func cliPi(userArgs []string) int {
 		if code := cliStart(); code != 0 {
 			return code
 		}
-	} else if err := requireMatchingConfig(); err != nil {
-		// A mismatching config must not silently reuse the live manager.
+	}
+	// Re-check after ANY discovery, including the spawn-then-poll path: the
+	// winner found there may record a different config than this invocation
+	// requested; silent reuse of a mismatching manager is never allowed.
+	if err := requireMatchingConfig(); err != nil {
 		fmt.Fprintf(os.Stderr, "splash-man: %v\n", err)
 		return 1
 	}
@@ -337,7 +346,22 @@ func newCmd(name string, args ...string) *exec.Cmd {
 
 // liveManager returns the descriptor of a manager that answers hello with the
 // descriptor's own identity, or nil. It never signals the recorded PID.
+// liveManagerFn is the discovery seam tests use to exercise the wait/discovery
+// path deterministically without detached processes; production leaves it nil.
+var liveManagerFn func() *managerHandle
+
+// spawnManagerFn is the spawn seam for the same reason; production spawns the
+// real detached daemon.
+var spawnManagerFn = spawnDetachedServe
+
 func liveManager() *managerHandle {
+	if liveManagerFn != nil {
+		return liveManagerFn()
+	}
+	return discoverLiveManager()
+}
+
+func discoverLiveManager() *managerHandle {
 	dir := managerDir()
 	d, err := LoadDescriptor(dir)
 	if err != nil {

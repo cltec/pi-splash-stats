@@ -769,21 +769,26 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	s.mu.Unlock()
 
 	// Wait-only bounded drain: gateway work must reach zero AND a FRESH passive
-	// native observation must show the engine idle. Unknown or stale native
-	// counts are never treated as idle: the drain declines at its bound.
+	// native observation must show EVERY live engine model idle (the probe runs
+	// regardless of any cached ready ID — a failed warm can leave native work
+	// running). The probe context carries the full drain deadline, and an idle
+	// observation is accepted only inside that deadline. Unknown counts, missing
+	// targets, or an expired deadline decline at the bound; nothing force-tears
+	// down.
 	deadline := time.Now().Add(s.DrainTimeout)
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), s.DrainTimeout)
+	defer cancelProbe()
 	for {
 		s.mu.Lock()
 		inFlight := s.gatewayInFlight
-		readyID := s.readyModelID
 		s.mu.Unlock()
-		nativeIdle := true
-		if readyID != "" && backend != nil {
-			if count, known := backend.PassiveActiveRequests(ctx, readyID); !known || count > 0 {
-				nativeIdle = false
+		nativeIdle := false
+		if backend != nil {
+			if idle, known := backend.NativeDrainState(probeCtx); known && idle {
+				nativeIdle = true
 			}
 		}
-		if inFlight == 0 && nativeIdle {
+		if inFlight == 0 && nativeIdle && !time.Now().After(deadline) {
 			break
 		}
 		if time.Now().After(deadline) {
