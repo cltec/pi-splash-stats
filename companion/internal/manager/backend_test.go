@@ -224,14 +224,18 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		case "/ready":
 			writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
 		case "/status":
+			// Marshal under the fixture lock: tests mutate the status map
+			// concurrently (work-appears-after-admission scenarios).
 			fb.mu.Lock()
 			delay := fb.statusDelay
-			status := fb.status
+			data, _ := json.Marshal(fb.status)
 			fb.mu.Unlock()
 			if delay > 0 {
 				time.Sleep(delay)
 			}
-			writeJSON(w, http.StatusOK, status)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
 		case "/v1/models":
 			writeJSON(w, http.StatusOK, fb.catalog)
 		default:

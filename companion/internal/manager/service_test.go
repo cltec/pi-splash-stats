@@ -1190,3 +1190,71 @@ func TestStopDeclinesWhenIdleObservedAfterDeadline(t *testing.T) {
 		t.Fatalf("shutdown error = %v, want a drain decline", err)
 	}
 }
+
+// TestStopDeclinesOnTinyFractionalNativeCount proves a work count that only
+// looks like zero after float coercion (1e-400 underflows to 0) is unknown:
+// typed integer decoding must refuse it instead of silently idling.
+func TestStopDeclinesOnTinyFractionalNativeCount(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 300 * time.Millisecond
+	fb.mu.Lock()
+	fb.status["active_requests"] = json.RawMessage(`1e-400`)
+	fb.mu.Unlock()
+	t.Cleanup(func() {
+		fb.mu.Lock()
+		fb.status["active_requests"] = float64(0)
+		fb.mu.Unlock()
+	})
+	err := s.Shutdown(context.Background())
+	if err == nil {
+		t.Fatal("Shutdown accepted a subnormal-float work count as idle")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+}
+
+// TestStopHonorsCallerCancellationWithoutTeardown proves the production stop
+// contract: a cancelled caller context declines the drain (restoring admission)
+// instead of forcing teardown; the manager stays usable afterwards.
+func TestStopHonorsCallerCancellationWithoutTeardown(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+	s.chatOverride = func(_ context.Context, _ []byte, w io.Writer) error {
+		_, err := io.WriteString(w, "data: [DONE]\n\n")
+		return err
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 2 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := s.Shutdown(ctx)
+	if err == nil {
+		t.Fatal("Shutdown completed teardown after caller cancellation")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+	// Admission was restored: the still-running manager serves a request.
+	fingerprint := validChatFingerprint(t, s, "planner")
+	req, _ := http.NewRequest("POST", s.Origin()+"/v1/chat/completions", strings.NewReader(`{"model":"planner","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+	if err != nil {
+		t.Fatalf("manager unusable after declined drain: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("chat after declined drain = %d", resp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, DescriptorFileName)); err != nil {
+		t.Fatalf("descriptor removed after declined drain: %v", err)
+	}
+}

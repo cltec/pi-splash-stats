@@ -775,23 +775,26 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	// observation is accepted only inside that deadline. Unknown counts, missing
 	// targets, or an expired deadline decline at the bound; nothing force-tears
 	// down.
-	deadline := time.Now().Add(s.DrainTimeout)
-	probeCtx, cancelProbe := context.WithTimeout(context.Background(), s.DrainTimeout)
-	defer cancelProbe()
+	// The drain context derives from the CALLER's context with the full drain
+	// deadline: caller cancellation and bound expiry share one fail-closed
+	// outcome (decline + reopen admission), never an unintended forced stop.
+	drainCtx, cancelDrain := context.WithTimeout(ctx, s.DrainTimeout)
+	defer cancelDrain()
 	for {
 		s.mu.Lock()
 		inFlight := s.gatewayInFlight
 		s.mu.Unlock()
 		nativeIdle := false
 		if backend != nil {
-			if idle, known := backend.NativeDrainState(probeCtx); known && idle {
+			if idle, known := backend.NativeDrainState(drainCtx); known && idle {
 				nativeIdle = true
 			}
 		}
-		if inFlight == 0 && nativeIdle && !time.Now().After(deadline) {
+		// Honor idle only while the drain context is live and inside the bound.
+		if inFlight == 0 && nativeIdle && drainCtx.Err() == nil {
 			break
 		}
-		if time.Now().After(deadline) {
+		if drainCtx.Err() != nil {
 			s.mu.Lock()
 			s.draining = false
 			s.revision++
@@ -800,12 +803,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 		select {
 		case <-time.After(25 * time.Millisecond):
-		case <-ctx.Done():
-			s.mu.Lock()
-			s.draining = false
-			s.revision++
-			s.mu.Unlock()
-			return errDrainTimeout
+		case <-drainCtx.Done():
 		}
 	}
 

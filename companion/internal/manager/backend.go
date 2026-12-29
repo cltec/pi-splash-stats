@@ -9,12 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -525,19 +525,21 @@ func (b *Backend) NativeDrainState(ctx context.Context) (idle bool, known bool) 
 		if err != nil || code != 200 {
 			return false, false
 		}
-		var status map[string]any
-		if err := json.Unmarshal(data, &status); err != nil {
+		// Typed integer decoding: a count like 1e-400 would underflow to float
+		// zero and silently read as idle, so the literal must be a non-negative
+		// integer — anything else (fraction, exponent, negative, overflow) is
+		// unknown and fails closed.
+		var body struct {
+			ActiveRequests *json.Number `json:"active_requests"`
+		}
+		if err := json.Unmarshal(data, &body); err != nil || body.ActiveRequests == nil {
 			return false, false
 		}
-		v, ok := status["active_requests"]
-		if !ok {
+		n, err := strconv.ParseInt(body.ActiveRequests.String(), 10, 64)
+		if err != nil || n < 0 {
 			return false, false
 		}
-		f, ok := v.(float64)
-		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f != math.Trunc(f) {
-			return false, false
-		}
-		if f > 0 {
+		if n > 0 {
 			return false, true // known and busy
 		}
 	}
