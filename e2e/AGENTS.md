@@ -15,6 +15,8 @@ The packed path proves the release-shape allowlist and manifest; it does **not**
 
 Run with `npm run test:e2e`. By default the runner packs the current tree; do not pre-pack or commit a tarball. `PACKAGE_ARCHIVE=/absolute/file.tgz` deliberately reuses an exact checked release archive instead of repacking.
 
+The managed journey lane (`e2e/managed/journey.py`, rules in [`e2e/managed/AGENTS.md`](managed/AGENTS.md)) is a separate, explicitly invoked proof of the `splash-man` managed path with pinned Pi and llama-swap. It is not run by `npm run test:e2e`, `npm test`, or `npm run check`; keep the two lanes independent.
+
 ## Environment
 
 - Node.js 22.18+. CI runs Node 22 and 24 on Linux with the same commands; local verification here uses Node 22.

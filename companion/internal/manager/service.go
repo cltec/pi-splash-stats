@@ -1,0 +1,815 @@
+package manager
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// ErrLiveManager reports that an authenticated manager already owns the
+// runtime directory; callers reuse it instead of starting a second instance.
+var ErrLiveManager = errors.New("a splash-man manager is already running")
+
+// errDrainTimeout reports a declined stop because admitted work did not drain.
+var errDrainTimeout = errors.New("drain timeout: admitted work is still in flight; nothing was stopped")
+
+// ActiveConfigFileName records the config path of the running manager so a
+// later invocation can reject a mismatched config file while it runs.
+const ActiveConfigFileName = "active-config-path"
+
+// Phases reported by status/state (Task 1 subset of the CLI vocabulary).
+const (
+	PhaseStopped  = "stopped"
+	PhaseStarting = "starting"
+	PhaseReady    = "ready"
+	PhaseDegraded = "degraded"
+)
+
+// VerifiedMetadata mirrors the shared protocol's nullable capability proof.
+// Task 1 leaves it null; later slices populate it from actual verification.
+type VerifiedMetadata struct {
+	ConfigGeneration               int      `json:"configGeneration"`
+	ContextWindow                  int      `json:"contextWindow"`
+	MaxTokens                      int      `json:"maxTokens"`
+	Input                          []string `json:"input"`
+	Reasoning                      bool     `json:"reasoning"`
+	ThinkingLevelMap               any      `json:"thinkingLevelMap"`
+	SupportsMidConvoSystemMessages bool     `json:"supportsMidConvoSystemMessages"`
+	Fingerprint                    string   `json:"fingerprint"`
+}
+
+// OperationState mirrors the shared protocol operation object (null until used).
+type OperationState struct {
+	ID        string  `json:"id"`
+	Kind      string  `json:"kind"`
+	TargetID  string  `json:"targetId"`
+	Phase     string  `json:"phase"`
+	Restored  bool    `json:"restored"`
+	ErrorCode *string `json:"errorCode"`
+}
+
+// ModelState is one catalog entry in the state document.
+type ModelState struct {
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	UpstreamID string            `json:"upstreamId"`
+	Phase      string            `json:"phase"`
+	Verified   *VerifiedMetadata `json:"verified"`
+}
+
+// StateResponse is GET /manager/v1/state per the shared protocol.
+type StateResponse struct {
+	Schema           int             `json:"schema"`
+	ConfigGeneration int             `json:"configGeneration"`
+	Revision         int64           `json:"revision"`
+	Phase            string          `json:"phase"`
+	ReadyModelID     *string         `json:"readyModelId"`
+	GatewayInFlight  int             `json:"gatewayInFlight"`
+	SplashActive     *int            `json:"splashActive"`
+	Models           []ModelState    `json:"models"`
+	Operation        *OperationState `json:"operation"`
+	// LastVerifiedFingerprint is the manager-observed fingerprint of the most
+	// recent inference request carrying X-Splash-Man-Model-Fingerprint that
+	// matches the verified capability fingerprint (metadata, not a secret).
+	LastVerifiedFingerprint *string `json:"lastVerifiedFingerprint"`
+}
+
+// Service is the authenticated shared manager: one loopback listener per user,
+// descriptor ownership, admission, and the inference pass-through.
+type Service struct {
+	// Dir is the private runtime directory (0700), default $HOME/.pi/agent/splash.
+	Dir string
+	// DrainTimeout bounds a stop drain; expiry declines the stop.
+	DrainTimeout time.Duration
+	// StartTimeout bounds backend readiness and live-manager probing.
+	StartTimeout time.Duration
+
+	cfg             *Config
+	startErr        error    // test seam: fail backend start without spawning
+	backendOverride *Backend // test seam: pre-built backend treated as ready
+	configPath      string
+	instanceID      string
+	token           string
+	backend         *Backend
+	chatOverride    func(ctx context.Context, payload []byte, w io.Writer) error
+
+	mu               sync.Mutex
+	onStopped        func() // invoked once when a stop succeeds
+	stoppedNotified  bool
+	caps             *Capabilities
+	lastFingerprint  string
+	phase            string
+	revision         int64
+	configGeneration int
+	readyModelID     string
+	gatewayInFlight  int
+	splashActive     *int
+	draining         bool
+	listener         net.Listener
+	server           *http.Server
+	running          bool
+}
+
+// NewService prepares a manager for a validated config. Identity material is
+// generated per instance; it never touches the user's ambient environment.
+func NewService(cfg *Config) *Service {
+	instanceID, err := randomHex(16)
+	if err != nil {
+		panic(fmt.Sprintf("cannot generate instance id: %v", err))
+	}
+	token, err := randomHex(32)
+	if err != nil {
+		panic(fmt.Sprintf("cannot generate service token: %v", err))
+	}
+	return &Service{cfg: cfg, instanceID: instanceID, token: token, phase: PhaseStopped, DrainTimeout: 30 * time.Second, StartTimeout: 20 * time.Second}
+}
+
+// InstanceID, Token, Origin, ConfigPath expose identity for diagnostics and
+// the authenticated client paths. Token is a secret: never log or print it.
+func (s *Service) InstanceID() string { return s.instanceID }
+func (s *Service) Token() string      { return s.token }
+func (s *Service) Origin() string     { return originOf(s.listener) }
+func (s *Service) ConfigPath() string { return s.configPath }
+
+func originOf(ln net.Listener) string {
+	if ln == nil {
+		return ""
+	}
+	return "http://" + ln.Addr().String()
+}
+
+// noteGatewayActivity bumps the monotonic revision (state mutations do too).
+func (s *Service) noteGatewayActivity() {
+	s.mu.Lock()
+	s.revision++
+	s.mu.Unlock()
+}
+
+// Start acquires ownership, verifies no live manager holds the directory,
+// starts the owned backend and the authenticated listener, and publishes the
+// descriptor. A stale or foreign descriptor never causes signaling or reuse.
+func (s *Service) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return ErrAlreadyRunning
+	}
+	s.mu.Unlock()
+
+	dir := s.runtimeDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("cannot create runtime directory %s: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("cannot secure runtime directory %s: %w", dir, err)
+	}
+	unlock, err := acquireOwnershipLock(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	// A live manager with matching identity means reuse, never a second
+	// instance and never signaling its PID.
+	if live, err := LoadDescriptor(dir); err == nil && live.InstanceID != "" {
+		probeCtx, cancel := context.WithTimeout(ctx, boundedTimeout(s.StartTimeout, 2*time.Second))
+		match := helloMatches(probeCtx, live.Origin, s.instanceID)
+		cancel()
+		if match {
+			return fmt.Errorf("%w (origin %s)", ErrLiveManager, live.Origin)
+		}
+	}
+
+	cfgPath := s.cfgPathResolved()
+	if err := s.ensureConfigPathRecorded(dir, cfgPath); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.configPath = cfgPath
+	s.mu.Unlock()
+
+	s.mu.Lock()
+	s.phase = PhaseStarting
+	s.revision++
+	s.mu.Unlock()
+
+	var backend *Backend
+	var startErr error
+	switch {
+	case s.startErr != nil:
+		startErr = s.startErr
+	case s.backendOverride != nil:
+		backend = s.backendOverride // seam: already usable
+	default:
+		b := NewBackend(s.cfg)
+		b.RuntimeDir = s.runtimeDir()
+		startErr = b.Start(ctx)
+		backend = b
+	}
+	if startErr != nil {
+		s.mu.Lock()
+		s.phase = PhaseDegraded
+		s.revision++
+		s.mu.Unlock()
+		return fmt.Errorf("starting managed llama-swap: %w", startErr)
+	}
+	s.backend = backend
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = backend.Stop(context.Background())
+		return fmt.Errorf("cannot bind loopback listener: %w", err)
+	}
+	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second}
+	s.mu.Lock()
+	s.listener, s.server, s.running = ln, srv, true
+	s.phase = PhaseReady
+	s.configGeneration = 1
+	s.revision++
+	s.mu.Unlock()
+
+	descriptor := Descriptor{Schema: DescriptorSchema, InstanceID: s.instanceID,
+		Origin: s.Origin(), Token: s.token, PID: os.Getpid()}
+	if err := PublishDescriptor(dir, descriptor); err != nil {
+		_ = srv.Close()
+		_ = backend.Stop(context.Background())
+		s.mu.Lock()
+		s.running, s.listener, s.server = false, nil, nil
+		s.phase = PhaseDegraded
+		s.mu.Unlock()
+		return fmt.Errorf("cannot publish runtime descriptor: %w", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	go func() {
+		if err := <-errCh; err != nil && err != http.ErrServerClosed {
+			s.mu.Lock()
+			s.phase = PhaseDegraded
+			s.revision++
+			s.mu.Unlock()
+		}
+	}()
+	return nil
+}
+
+func boundedTimeout(a, b time.Duration) time.Duration {
+	if a > 0 && a < b {
+		return a
+	}
+	return b
+}
+
+func (s *Service) cfgPathResolved() string {
+	if s.configPath != "" {
+		return s.configPath
+	}
+	p, err := ResolveConfigPath("")
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
+func (s *Service) ensureConfigPathRecorded(dir, cfgPath string) error {
+	if cfgPath == "" {
+		return nil
+	}
+	recorded, err := os.ReadFile(filepath.Join(dir, ActiveConfigFileName))
+	if err == nil && strings.TrimSpace(string(recorded)) != "" &&
+		strings.TrimSpace(string(recorded)) != cfgPath {
+		return fmt.Errorf("%w (running: %s; requested: %s)", ErrConfigMismatch,
+			strings.TrimSpace(string(recorded)), cfgPath)
+	}
+	return writePrivateFile(filepath.Join(dir, ActiveConfigFileName), []byte(cfgPath+"\n"))
+}
+
+func (s *Service) runtimeDir() string {
+	if s.Dir != "" {
+		return s.Dir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, ".pi", "agent", "splash")
+}
+
+// acquireOwnershipLock serializes start/stop across processes with a
+// non-blocking flock retry loop bounded by the caller's deadline.
+func acquireOwnershipLock(dir string) (func(), error) {
+	path := filepath.Join(dir, "owner.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open ownership lock %s: %w", path, err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			f.Close()
+			return nil, fmt.Errorf("ownership lock %s: %w", path, err)
+		}
+		if time.Now().After(deadline) {
+			f.Close()
+			return nil, fmt.Errorf("timed out acquiring ownership lock %s (another splash-man operation may be stuck)", path)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// helloMatches probes a candidate manager origin WITHOUT credentials (hello
+// receives none) and compares the returned instance identity.
+func helloMatches(ctx context.Context, origin, wantInstance string) bool {
+	if origin == "" {
+		return false
+	}
+	if err := ValidateOrigin(origin); err != nil {
+		return false
+	}
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect },
+		Timeout:       2 * time.Second,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/manager/v1/hello", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return false
+	}
+	var hello struct {
+		Schema     int    `json:"schema"`
+		InstanceID string `json:"instanceId"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if json.Unmarshal(body, &hello) != nil {
+		return false
+	}
+	return hello.Schema == DescriptorSchema && hello.InstanceID == wantInstance
+}
+
+// StateSnapshot returns the current state document.
+func (s *Service) StateSnapshot() StateResponse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := StateResponse{
+		Schema:           DescriptorSchema,
+		ConfigGeneration: s.configGeneration,
+		Revision:         s.revision,
+		Phase:            s.phase,
+		GatewayInFlight:  s.gatewayInFlight,
+		SplashActive:     s.splashActive,
+		Operation:        nil,
+		Models:           []ModelState{},
+	}
+	if s.readyModelID != "" {
+		id := s.readyModelID
+		out.ReadyModelID = &id
+	}
+	for _, m := range s.cfg.Models {
+		phase := "unloaded"
+		var verified *VerifiedMetadata
+		if m.ID == s.readyModelID {
+			phase = "ready"
+			if caps := s.caps; caps != nil { // caller holds s.mu
+				verified = &VerifiedMetadata{
+					ConfigGeneration: s.configGeneration,
+					ContextWindow:    caps.ContextWindow,
+					MaxTokens:        DefaultOutputCeiling,
+					Input:            append([]string{}, caps.Input...),
+					Reasoning:        caps.Reasoning,
+					Fingerprint:      caps.Fingerprint,
+				}
+			}
+		}
+		out.Models = append(out.Models, ModelState{
+			ID: m.ID, Name: m.ID, UpstreamID: m.SplashModelID,
+			Phase: phase, Verified: verified,
+		})
+	}
+	if s.lastFingerprint != "" {
+		fp := s.lastFingerprint
+		out.LastVerifiedFingerprint = &fp
+	}
+	return out
+}
+
+// handler routes the authenticated manager surface. Only hello is
+// credential-free; everything else requires the private bearer token.
+func (s *Service) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/manager/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "hello is GET only")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"schema": DescriptorSchema, "instanceId": s.instanceID,
+		})
+	})
+	mux.HandleFunc("/manager/v1/state", s.authed(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "state is GET only")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, s.StateSnapshot())
+	}))
+	mux.HandleFunc("/manager/v1/stop", s.authed(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "stop is POST only")
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), s.DrainTimeout+5*time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "drain_timeout", err.Error())
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{"schema": DescriptorSchema, "phase": PhaseStopped})
+	}))
+	mux.HandleFunc("/v1/chat/completions", s.authed(func(w http.ResponseWriter, r *http.Request) {
+		s.serveChat(w, r)
+	}))
+	// Internal convenience used by `splash-man pi` to warm+verify the initial
+	// model before launching Pi. Authenticated; not part of the public protocol.
+	mux.HandleFunc("/manager/v1/ensure_ready", s.authed(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "ensure_ready is POST only")
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var doc struct {
+			ModelID string `json:"modelId"`
+		}
+		target := ""
+		if json.Unmarshal(body, &doc) == nil {
+			target = doc.ModelID
+		}
+		if target != "" && !s.knownModel(target) {
+			writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("model %q is not in the managed catalog", target))
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), s.StartTimeout)
+		defer cancel()
+		if err := s.ensureReadyModel(ctx, target); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "model_not_ready", err.Error())
+			return
+		}
+		writeJSONResp(w, http.StatusOK, s.StateSnapshot())
+	}))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "no such manager route")
+	})
+	return mux
+}
+
+func (s *Service) authed(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		const prefix = "Bearer "
+		if !strings.HasPrefix(auth, prefix) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "missing bearer token")
+			return
+		}
+		got := strings.TrimPrefix(auth, prefix)
+		if len(got) != len(s.token) || !constantTimeEqual(got, s.token) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var diff byte
+	for i := 0; i < len(a); i++ {
+		diff |= a[i] ^ b[i]
+	}
+	return diff == 0
+}
+
+func writeError(w http.ResponseWriter, code int, errorCode, message string) {
+	writeJSONResp(w, code, map[string]any{"error": map[string]any{"code": errorCode, "message": message}})
+}
+
+func writeJSONResp(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// serveChat applies admission (drain/busy, known model, ready identity) and
+// forwards the payload through the owned backend without capturing bodies.
+func (s *Service) serveChat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "chat is POST only")
+		return
+	}
+	s.mu.Lock()
+	draining := s.draining
+	running := s.running
+	s.mu.Unlock()
+	if !running {
+		writeError(w, http.StatusServiceUnavailable, "manager_stopped", "the shared manager is stopped; run splash-man start or splash-man pi")
+		return
+	}
+	if draining {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "manager_busy", "manager is draining admitted work; retry shortly")
+		return
+	}
+	payload, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "cannot read request body")
+		return
+	}
+	modelID, ok := payloadModelID(payload)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request body must be a JSON object with a string model")
+		return
+	}
+	if !s.knownModel(modelID) {
+		writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("model %q is not in the managed catalog", modelID))
+		return
+	}
+	// Managed fingerprint gate: inference must carry the exact verified-model
+	// fingerprint the manager proved (X-Splash-Man-Model-Fingerprint). Missing
+	// or mismatching headers are rejected before any backend work; the
+	// fingerprint is capability metadata, never a secret, and nothing here is
+	// logged. Readiness bootstrap goes through ensure_ready / `splash-man pi`.
+	s.mu.Lock()
+	expectedFingerprint := ""
+	if s.caps != nil {
+		expectedFingerprint = s.caps.Fingerprint
+	}
+	s.mu.Unlock()
+	if expectedFingerprint == "" || r.Header.Get("X-Splash-Man-Model-Fingerprint") != expectedFingerprint {
+		writeError(w, http.StatusForbidden, "model_fingerprint_mismatch",
+			"request must carry the verified model fingerprint (X-Splash-Man-Model-Fingerprint)")
+		return
+	}
+	if err := s.ensureReadyModel(r.Context(), modelID); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "model_not_ready", err.Error())
+		return
+	}
+	s.mu.Lock()
+	s.lastFingerprint = expectedFingerprint
+	s.revision++
+	s.mu.Unlock()
+	s.mu.Lock()
+	s.gatewayInFlight++
+	s.revision++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.gatewayInFlight--
+		s.revision++
+		s.mu.Unlock()
+	}()
+	forward := s.chatOverride
+	if forward == nil {
+		forward = func(ctx context.Context, payload []byte, w io.Writer) error {
+			return s.backend.ProxyChat(ctx, payload, w)
+		}
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	// Flush after every write: the server buffers small writes, so without
+	// this an SSE progress frame stays invisible until the stream ends.
+	stream := io.Writer(w)
+	if f, ok := w.(http.Flusher); ok {
+		stream = &flushOnWriteWriter{w: w, f: f}
+	}
+	if err := forward(r.Context(), payload, stream); err != nil {
+		// Headers may already be sent; the client observes the interrupted
+		// stream. Never log or store the body.
+		return
+	}
+}
+
+// flushOnWriteWriter forwards writes to an http.ResponseWriter and flushes
+// after each one, so small SSE frames reach clients immediately instead of
+// sitting in the server write buffer until the stream completes.
+type flushOnWriteWriter struct {
+	w http.ResponseWriter
+	f http.Flusher
+}
+
+func (fw *flushOnWriteWriter) Write(p []byte) (int, error) {
+	n, err := fw.w.Write(p)
+	fw.f.Flush()
+	return n, err
+}
+
+func payloadModelID(payload []byte) (string, bool) {
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(payload, &doc) != nil {
+		return "", false
+	}
+	if doc.Model == "" {
+		return "", false
+	}
+	return doc.Model, true
+}
+
+func (s *Service) knownModel(id string) bool {
+	if !canonicalIDPattern.MatchString(id) {
+		return false
+	}
+	for _, m := range s.cfg.Models {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureReadyModel guarantees a verified ready model before forwarding: the
+// requested one when known, otherwise the first canonical sorted ID. It never
+// claims readiness for a wrong Splash ID or owner (VerifyReadyModel fails closed).
+func (s *Service) ensureReadyModel(ctx context.Context, requested string) error {
+	s.mu.Lock()
+	ready := s.readyModelID
+	s.mu.Unlock()
+	if ready == requested && s.backend != nil && s.backend.Origin() != "" {
+		return nil
+	}
+	// Task 1 manages one verified model: inference for a different model while
+	// one is ready is a conflict, not an implicit switch.
+	if ready != "" && requested != "" && requested != ready {
+		return fmt.Errorf("model %q conflicts with the ready model %q; no automatic switching in this slice", requested, ready)
+	}
+	target := requested
+	if target == "" {
+		target = s.firstModelID()
+	}
+	if target == "" {
+		return errors.New("no managed models configured")
+	}
+	if s.backend == nil || s.backend.Origin() == "" {
+		return fmt.Errorf("managed backend is not running")
+	}
+	if err := s.backend.WarmModel(ctx, target); err != nil {
+		return err
+	}
+	vm, err := s.backend.VerifyReadyModel(ctx, target, s.splashIDFor(target))
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.readyModelID = vm.ID
+	s.caps = vm.Capabilities
+	s.revision++
+	if vm.ActiveRequests >= 0 {
+		n := vm.ActiveRequests
+		s.splashActive = &n
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Service) splashIDFor(canonicalID string) string {
+	for _, m := range s.cfg.Models {
+		if m.ID == canonicalID {
+			return m.SplashModelID
+		}
+	}
+	return ""
+}
+
+func (s *Service) firstModelID() string {
+	ids := make([]string, 0, len(s.cfg.Models))
+	for _, m := range s.cfg.Models {
+		ids = append(ids, m.ID)
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	// Config keeps models sorted canonically; take the first.
+	return s.cfg.Models[0].ID
+}
+
+// Shutdown drains admitted work, stops the owned backend and listener, and
+// removes the descriptor. It never signals by descriptor PID and never force-
+// cancels accepted work: a drain timeout declines the operation and reopens
+// admission.
+func (s *Service) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return nil
+	}
+	s.draining = true
+	s.revision++
+	backend := s.backend
+	s.mu.Unlock()
+
+	// Wait-only bounded drain: gateway work must reach zero (and a known
+	// idle Splash stays idle). Unknown engine counts are not treated as idle
+	// on their own; gateway zero plus no held streams satisfies Task 1 stop.
+	deadline := time.Now().Add(s.DrainTimeout)
+	for {
+		s.mu.Lock()
+		inFlight := s.gatewayInFlight
+		active := s.splashActive
+		s.mu.Unlock()
+		if inFlight == 0 && (active == nil || *active == 0) {
+			break
+		}
+		if time.Now().After(deadline) {
+			s.mu.Lock()
+			s.draining = false
+			s.revision++
+			s.mu.Unlock()
+			return errDrainTimeout
+		}
+		select {
+		case <-time.After(25 * time.Millisecond):
+		case <-ctx.Done():
+			s.mu.Lock()
+			s.draining = false
+			s.revision++
+			s.mu.Unlock()
+			return errDrainTimeout
+		}
+	}
+
+	dir := s.runtimeDir()
+	unlock, err := acquireOwnershipLock(dir)
+	if err != nil {
+		s.mu.Lock()
+		s.draining = false
+		s.revision++
+		s.mu.Unlock()
+		return err
+	}
+	defer unlock()
+
+	if backend != nil {
+		if err := backend.Stop(context.Background()); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.backend = nil
+		s.mu.Unlock()
+	}
+	srv := s.server
+	s.mu.Lock()
+	s.server = nil
+	s.listener = nil
+	s.running = false
+	s.phase = PhaseStopped
+	s.readyModelID = ""
+	s.revision++
+	s.mu.Unlock()
+	if srv != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = srv.Shutdown(shutdownCtx)
+		cancel()
+	}
+	_ = os.Remove(filepath.Join(dir, DescriptorFileName))
+	_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
+	s.mu.Lock()
+	notify := s.onStopped != nil && !s.stoppedNotified
+	s.stoppedNotified = true
+	s.mu.Unlock()
+	if notify {
+		s.onStopped()
+	}
+	return nil
+}
+
+// SetOnStopped registers a callback fired exactly once when a stop succeeds;
+// the foreground daemon uses it to exit when an authenticated stop arrives.
+func (s *Service) SetOnStopped(fn func()) {
+	s.mu.Lock()
+	s.onStopped = fn
+	s.mu.Unlock()
+}

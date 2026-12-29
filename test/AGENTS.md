@@ -30,9 +30,10 @@ Temporary filesystem fixtures and isolated local Node child processes are allowe
 
 | Layer | Target |
 | --- | --- |
-| Wiring | The silent adapter: no commands, tools, event listeners, messages, or startup notifications are registered or emitted; repeated registration (reload) stays silent. |
+| Wiring | The adapter contract: no slash commands or tools are registered; repeated registration (reload) stays stable. Stats/enrichment wiring is verified through the fake `ExtensionAPI` and pure modules. |
+| Managed client | `src/manager-client.ts`: launch-env validation, hello-before-token attestation ordering, fail-closed handling (offline tests in `test/manager-client.test.ts`). |
 | Tooling | Pure helpers used by packaging, e2e, and release: allowlist decisions, child environment allowlists, archive parsing, manifest validation, result sanitization, and release metadata. Release CLI tests may run the local Node binary in a temporary fixture with a child process. Do not spawn `npm pack` or Pi here. |
-| Contract | The skeleton's silence stays aligned with `README.md`, `src/AGENTS.md`, SPECIFICATION.md section 8.4, and the e2e smoke assertions. |
+| Contract | The silence contract stays aligned with `README.md`, `src/AGENTS.md`, SPECIFICATION.md section 8.4, and the e2e smoke assertions. |
 
 Wiring tests use a small fake:
 

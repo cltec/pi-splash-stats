@@ -37,6 +37,7 @@ import {
 import { enrichPayload, isPlainObject, matchesStreamRequest } from "./transport.ts";
 import { installFetchObserver, baseUrlFromRequestUrl } from "./fetch-observer.ts";
 import { UiController } from "./ui.ts";
+import { ManagerClient, isManagedTarget, providerRegistration, readLaunchEnv, readManagerToken } from "./manager-client.ts";
 
 /** The foreground operation that owns the display (SPEC 9, 10.2). */
 type Phase = "chat" | "compaction" | "branch";
@@ -51,6 +52,28 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   // Bar style is chosen once at load, not per request: PI_SPLASHSTATS_BAR_TYPE
   // "0" renders classic blocks, anything else (including unset) renders ribbon.
   const barType = parseBarType(process.env.PI_SPLASHSTATS_BAR_TYPE);
+  // Managed mode is active whenever the launcher sets SPLASH_MAN_LAUNCH, even
+  // when the descriptor is invalid: attestation then always fails closed and
+  // requests pass through unchanged — never via direct discovery.
+  const launch = readLaunchEnv();
+  const managed = process.env.SPLASH_MAN_LAUNCH !== undefined
+    ? new ManagerClient(launch
+        ? { origin: launch.origin, instanceId: launch.instanceId, token: readManagerToken(), fingerprint: launch.capabilities?.fingerprint }
+        : {})
+    : null;
+  if (launch) {
+    // Provider registration happens before Pi resolves its model defaults.
+    // A registration failure must never break Pi; requests then stay unenriched.
+    try {
+      const registration = providerRegistration(launch, readManagerToken());
+      const register = (pi as unknown as { registerProvider?: (...args: unknown[]) => void }).registerProvider;
+      if (registration && typeof register === "function") {
+        register.call(pi, "splash-manager", registration);
+      }
+    } catch {
+      // Silent by design: statistics are transient UI content, never a crash.
+    }
+  }
   const state = {
     /** Increments on every session_start; identifies the runtime/session. */
     runtimeGeneration: 0,
@@ -107,7 +130,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   };
 
   const startDiscovery = (ctx: ExtensionContext, model: { api?: string; baseUrl?: string; id?: string } | undefined): void => {
-    if (state.disposed || !model) return;
+    if (managed || state.disposed || !model) return;
     void state.discovery
       .ensure(model, () => resolveAuth(ctx, model as ModelLike))
       .catch(() => false);
@@ -118,6 +141,24 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   };
 
   const isTui = (ctx: ExtensionContext): boolean => ctx.mode === "tui";
+
+  /**
+   * Single eligibility policy for chat and summary paths: managed attestation
+   * when the request actually targets the managed inference base (normalized;
+   * the summary path supplies the real request URL, never the provider name),
+   * otherwise the existing direct discovery cache. An ID collision with a real
+   * non-manager provider keeps direct discovery; an invalid launcher contract
+   * fails closed without discovery. Managed failures never fall back.
+   */
+  const verifyEligibility = async (model: ModelLike, ctx: ExtensionContext): Promise<boolean> => {
+    if (managed) {
+      if (launch && isManagedTarget(model.baseUrl ?? "", launch.origin)) {
+        return managed.attest(model.id ?? "");
+      }
+      if (!launch) return false;
+    }
+    return state.discovery.ensure(model, () => resolveAuth(ctx, model));
+  };
 
   /** Finalize a chat request exactly once and release UI ownership (SPEC 9). */
   const finalizeRequest = (request: RequestState): void => {
@@ -236,7 +277,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
       id: modelId,
       provider: ctx.model?.provider ?? "",
     };
-    const owned = await state.discovery.ensure(candidate, () => resolveAuth(ctx, candidate));
+    const owned = await verifyEligibility(candidate as ModelLike, ctx);
     if (!owned) return null;
     const request = createRequestState(
       state.runtimeGeneration,
@@ -308,8 +349,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
     const endpoint = normalizeEndpoint(model.baseUrl ?? "");
     if (!endpoint) return;
     const modelId = model.id;
-    return state.discovery
-      .ensure(model, () => resolveAuth(ctx, model))
+    return verifyEligibility(model as ModelLike, ctx)
       .then((verified) => {
         if (state.disposed || !verified) return;
         if (ctx.model?.id !== modelId) return; // selection changed while pending

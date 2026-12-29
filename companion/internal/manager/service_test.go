@@ -1,0 +1,840 @@
+package manager
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// --- helpers -------------------------------------------------------------
+
+// attachFakeBackend wires a service to the in-process fake backend surface so
+// unit tests never need the real llama-swap binary on PATH.
+func attachFakeBackend(t *testing.T, s *Service) *fakeBackend {
+	t.Helper()
+	fb := newFakeBackend(t)
+	fb.mu.Lock()
+	fb.running[0]["proxy"] = fb.upstream.URL
+	fb.mu.Unlock()
+	s.backendOverride = &Backend{origin: fb.server.URL, token: fb.token, client: loopbackClient()}
+	return fb
+}
+
+func newTestService(t *testing.T, cfg *Config) *Service {
+	t.Helper()
+	s := NewService(cfg)
+	s.Dir = t.TempDir()
+	s.DrainTimeout = 2 * time.Second
+	s.StartTimeout = 2 * time.Second
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+	})
+	return s
+}
+
+func testCfgModels() *Config {
+	return &Config{
+		HealthCheckTimeout: 15,
+		Models: []ModelEntry{
+			{ID: "planner", Cmd: "stub-planner", CheckEndpoint: "/ready", SplashModelID: "real-planner"},
+			{ID: "implementer", Cmd: "stub-implementer", CheckEndpoint: "/ready", SplashModelID: "real-implementer"},
+		},
+	}
+}
+
+func TestServiceHelloIsCredentialFree(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	origin := s.Origin()
+	// hello requires no credentials and leaks nothing else.
+	resp, err := http.Get(origin + "/manager/v1/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("hello status = %d", resp.StatusCode)
+	}
+	var hello struct {
+		Schema     int    `json:"schema"`
+		InstanceID string `json:"instanceId"`
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if err := json.Unmarshal(body, &hello); err != nil {
+		t.Fatalf("hello body %s: %v", body, err)
+	}
+	if hello.Schema != DescriptorSchema || hello.InstanceID != s.InstanceID() {
+		t.Fatalf("hello = %s", body)
+	}
+	if strings.Contains(string(body), s.Token()) {
+		t.Fatal("hello leaked the service token")
+	}
+	// Even bogus credentials are accepted-and-ignored for hello (it receives
+	// none): sending creds must never grant more than identity.
+	req, _ := http.NewRequest("GET", origin+"/manager/v1/hello", nil)
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	resp2, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("hello with bogus creds status = %d", resp2.StatusCode)
+	}
+}
+
+func TestServiceStateRequiresAuthAndIsMonotonic(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	origin := s.Origin()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}
+	// Unauthenticated -> 401 OpenAI-shaped error, no state leak.
+	resp, err := client.Get(origin + "/manager/v1/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("unauthenticated state status = %d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), `"code"`) {
+		t.Fatalf("error body not OpenAI-shaped: %s", body)
+	}
+	// Wrong token -> 401.
+	req, _ := http.NewRequest("GET", origin+"/manager/v1/state", nil)
+	req.Header.Set("Authorization", "Bearer nope")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("wrong-token state status = %d", resp.StatusCode)
+	}
+	// Correct token -> state with protocol fields.
+	st := s.fetchState(t)
+	if st.Schema != 1 {
+		t.Fatalf("state schema = %d", st.Schema)
+	}
+	first := st.Revision
+	if st.Phase == "" || st.Models == nil {
+		t.Fatalf("state missing phase/models: %+v", st)
+	}
+	if st.Operation != nil {
+		t.Fatalf("operation should be null until used: %+v", st.Operation)
+	}
+	for _, m := range st.Models {
+		if m.Verified != nil {
+			t.Fatalf("verified must be null before any verification: %+v", m)
+		}
+	}
+	// Revision is monotonic across mutations.
+	s.noteGatewayActivity()
+	second := s.fetchState(t)
+	if second.Revision <= first {
+		t.Fatalf("revision did not advance: %d -> %d", first, second.Revision)
+	}
+}
+
+func (s *Service) fetchState(t *testing.T) StateResponse {
+	t.Helper()
+	req, _ := http.NewRequest("GET", s.Origin()+"/manager/v1/state", nil)
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("state status = %d", resp.StatusCode)
+	}
+	var st StateResponse
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// validChatFingerprint bootstraps readiness through the authenticated internal
+// endpoint and returns the manager-proven fingerprint of the ready model — the
+// real capability value from the manager state document, never a placeholder.
+func validChatFingerprint(t *testing.T, s *Service, modelID string) string {
+	t.Helper()
+	req, _ := http.NewRequest("POST", s.Origin()+"/manager/v1/ensure_ready",
+		strings.NewReader(`{"modelId":"`+modelID+`"}`))
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("ensure_ready status = %d %s", resp.StatusCode, data)
+	}
+	st := s.fetchState(t)
+	for _, m := range st.Models {
+		if m.ID == modelID && m.Phase == "ready" && m.Verified != nil && m.Verified.Fingerprint != "" {
+			return m.Verified.Fingerprint
+		}
+	}
+	t.Fatalf("no verified fingerprint for model %q in the state document", modelID)
+	return ""
+}
+
+// TestServiceChatRejectsMissingOrMismatchedFingerprintHeader proves the
+// managed fingerprint gate: a request without the header, or with one that does
+// not match the manager-proven capability fingerprint, is rejected before any
+// backend work; only the exact match is admitted.
+func TestServiceChatRejectsMissingOrMismatchedFingerprintHeader(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+	var forwarded int64
+	s.chatOverride = func(_ context.Context, _ []byte, w io.Writer) error {
+		atomic.AddInt64(&forwarded, 1)
+		_, err := io.WriteString(w, "data: [DONE]\n\n")
+		return err
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	valid := validChatFingerprint(t, s, "planner")
+	post := func(fingerprint string) (int, string) {
+		req, _ := http.NewRequest("POST", s.Origin()+"/v1/chat/completions",
+			strings.NewReader(`{"model":"planner","stream":true}`))
+		req.Header.Set("Authorization", "Bearer "+s.Token())
+		if fingerprint != "" {
+			req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+		}
+		resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(data)
+	}
+	// Missing header -> rejected before the backend sees anything.
+	code, body := post("")
+	if code != 403 || !strings.Contains(body, "model_fingerprint_mismatch") {
+		t.Fatalf("missing-fingerprint chat = %d %s", code, body)
+	}
+	// Mismatching header -> rejected the same way; no secret leaks into the error.
+	code, body = post("not-the-verified-fingerprint")
+	if code != 403 || !strings.Contains(body, "model_fingerprint_mismatch") {
+		t.Fatalf("mismatched-fingerprint chat = %d %s", code, body)
+	}
+	if strings.Contains(body, s.Token()) {
+		t.Fatal("error response leaked the bearer token")
+	}
+	if atomic.LoadInt64(&forwarded) != 0 {
+		t.Fatalf("backend received %d forwarded requests despite rejection", atomic.LoadInt64(&forwarded))
+	}
+	// Exact match -> admitted and forwarded byte-for-byte.
+	code, body = post(valid)
+	if code != 200 || body != "data: [DONE]\n\n" {
+		t.Fatalf("valid-fingerprint chat = %d %s", code, body)
+	}
+	if atomic.LoadInt64(&forwarded) != 1 {
+		t.Fatalf("forwarded count after valid request = %d", atomic.LoadInt64(&forwarded))
+	}
+}
+
+func TestServiceChatAdmissionWrongModelAndBusy(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+	var forwarded []byte
+	s.chatOverride = func(_ context.Context, payload []byte, w io.Writer) error {
+		forwarded = payload
+		io.WriteString(w, "data: {\"prompt_progress\":{\"loaded\":1,\"total\":1}}\n\ndata: [DONE]\n\n")
+		return nil
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	origin := s.Origin()
+	fingerprint := validChatFingerprint(t, s, "planner")
+	post := func(body string, auth string) (int, string, http.Header) {
+		req, _ := http.NewRequest("POST", origin+"/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+		if auth != "" {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(data), resp.Header
+	}
+	// Unauthenticated inference -> 401.
+	code, body, _ := post(`{"model":"planner"}`, "")
+	if code != 401 {
+		t.Fatalf("unauthenticated chat status = %d %s", code, body)
+	}
+	// Unknown model -> OpenAI-shaped 404-style error.
+	code, body, _ = post(`{"model":"not-configured"}`, s.Token())
+	if code != 404 || !strings.Contains(body, "model_not_found") {
+		t.Fatalf("unknown model chat = %d %s", code, body)
+	}
+	// Known model streams through byte-for-byte.
+	code, body, _ = post(`{"model":"planner","stream":true}`, s.Token())
+	if code != 200 || body != "data: {\"prompt_progress\":{\"loaded\":1,\"total\":1}}\n\ndata: [DONE]\n\n" {
+		t.Fatalf("chat passthrough = %d %q", code, body)
+	}
+	if !strings.Contains(string(forwarded), "\"planner\"") {
+		t.Fatalf("forwarded payload missing model: %s", forwarded)
+	}
+}
+
+// TestServiceChatSSEFlushesSmallFramesBeforeEOF verifies that a small SSE
+// frame becomes client-visible through the real HTTP service while the
+// upstream stream is still held open before EOF. The Go server buffers writes
+// below its flush threshold, so without an explicit flush on the SSE path a
+// progress frame stays invisible until the stream ends — exactly the state
+// where a TUI spinner cannot show intermediate progress.
+func TestServiceChatSSEFlushesSmallFramesBeforeEOF(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+
+	// One small frame, far below any server write-buffer size.
+	firstFrame := "data: {\"prompt_progress\":{\"loaded\":1,\"total\":3}}\n\n"
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock) // never leave the handler goroutine stuck
+
+	s.chatOverride = func(ctx context.Context, _ []byte, w io.Writer) error {
+		if _, err := io.WriteString(w, firstFrame); err != nil {
+			return err
+		}
+		// Hold the stream open before EOF: deterministic barrier, bounded deadline.
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+			return errors.New("SSE hold barrier deadline expired")
+		}
+		_, err := io.WriteString(w, "data: [DONE]\n\n")
+		return err
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := validChatFingerprint(t, s, "planner")
+
+	req, err := http.NewRequest("POST", s.Origin()+"/v1/chat/completions",
+		strings.NewReader(`{"model":"planner","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+
+	// Request + first-frame read run together in a goroutine: without server-
+	// side flushing, neither headers nor the small frame leave the server
+	// until the handler completes, so this pair blocks for the whole hold.
+	type chatOutcome struct {
+		resp    *http.Response
+		data    []byte
+		doErr   error
+		readErr error
+	}
+	outcomes := make(chan chatOutcome, 1)
+	var resp *http.Response
+	go func() {
+		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}
+		r, doErr := client.Do(req)
+		if doErr != nil {
+			outcomes <- chatOutcome{nil, nil, doErr, nil}
+			return
+		}
+		buf := make([]byte, len(firstFrame))
+		n, readErr := io.ReadFull(r.Body, buf)
+		outcomes <- chatOutcome{r, buf[:n], nil, readErr}
+	}()
+	select {
+	case out := <-outcomes:
+		if out.doErr != nil {
+			t.Fatalf("chat request failed: %v", out.doErr)
+		}
+		defer out.resp.Body.Close()
+		if out.resp.StatusCode != http.StatusOK {
+			t.Fatalf("chat status = %d", out.resp.StatusCode)
+		}
+		if out.readErr != nil {
+			t.Fatalf("first SSE frame did not arrive while upstream held the stream: %v", out.readErr)
+		}
+		if string(out.data) != firstFrame {
+			t.Fatalf("first SSE frame = %q, want %q", out.data, firstFrame)
+		}
+		resp = out.resp
+	case <-time.After(2 * time.Second):
+		t.Fatal("first SSE frame never became client-visible within 2s while upstream was held before EOF (server-side buffering)")
+	}
+
+	// Release the barrier; the remaining frames arrive and the stream ends.
+	unblock()
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading rest of SSE stream: %v", err)
+	}
+	if !strings.Contains(string(rest), "data: [DONE]") {
+		t.Fatalf("stream tail missing [DONE]: %q", rest)
+	}
+}
+
+// TestServiceStopDrainsHeldStreams covers stream lifetime vs stop drain:
+// a held stream keeps admission busy; stop waits (and declines on timeout),
+// then succeeds once the stream closes.
+func TestServiceStopDrainsHeldStreams(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	s.chatOverride = func(ctx context.Context, _ []byte, _ io.Writer) error {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := validChatFingerprint(t, s, "planner")
+	go func() {
+		req, _ := http.NewRequest("POST", s.Origin()+"/v1/chat/completions",
+			strings.NewReader(`{"model":"planner"}`))
+		req.Header.Set("Authorization", "Bearer "+s.Token())
+		req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+		resp, err := (&http.Client{}).Do(req)
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	<-started
+	// While a stream is held, state reports gateway work.
+	st := s.fetchState(t)
+	if st.GatewayInFlight < 1 {
+		t.Fatalf("gatewayInFlight = %d while a stream is held", st.GatewayInFlight)
+	}
+	// Stop with a held stream must decline (drain timeout), not kill work.
+	ctx := context.Background()
+	err := s.Shutdown(ctx)
+	if err == nil {
+		t.Fatal("Shutdown() accepted a drain timeout with held work")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v", err)
+	}
+	// Admission reopens after a declined drain; the service still works.
+	close(release)
+	time.Sleep(100 * time.Millisecond)
+	st = s.fetchState(t)
+	if st.GatewayInFlight != 0 {
+		t.Fatalf("gatewayInFlight = %d after stream close", st.GatewayInFlight)
+	}
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() after drain error = %v", err)
+	}
+	// After stop, the listener is gone and the descriptor is removed.
+	if _, err := os.Stat(filepath.Join(s.Dir, DescriptorFileName)); !os.IsNotExist(err) {
+		t.Fatalf("descriptor still present after stop: %v", err)
+	}
+}
+
+func TestServiceOwnershipStaleDescriptorNeverSignalsPID(t *testing.T) {
+	dir := t.TempDir()
+	// A stale descriptor pointing at an unrelated live process (our helper).
+	unrelated := spawnHelper(t, "sleep")
+	defer func() { _ = unrelated.Kill(); _, _ = unrelated.Wait() }()
+	stale := Descriptor{Schema: DescriptorSchema, InstanceID: "stale-instance",
+		Origin: "http://127.0.0.1:1", Token: "stale-token", PID: unrelated.Pid}
+	if err := PublishDescriptor(dir, stale); err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(testCfgModels())
+	s.Dir = dir
+	s.StartTimeout = 2 * time.Second
+	attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatalf("Start() over stale descriptor error = %v", err)
+	}
+	defer func() { _ = s.Shutdown(context.Background()) }()
+	// The unrelated process must still be alive: we never signal descriptor PIDs.
+	if !processAlive(unrelated.Pid) {
+		t.Fatal("unrelated process exited: the service signalled a descriptor PID")
+	}
+	// A fresh descriptor now identifies our live service.
+	live, err := LoadDescriptor(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.InstanceID == "stale-instance" || live.InstanceID != s.InstanceID() {
+		t.Fatalf("descriptor not replaced by live instance: %+v", live)
+	}
+	if live.Origin != s.Origin() || live.Token != s.Token() {
+		t.Fatalf("descriptor does not match live service")
+	}
+}
+
+func TestServiceForeignListenerRejectsCredentials(t *testing.T) {
+	// A foreign server at the descriptor origin must receive NO credentials
+	// and no inference; the service treats it as stale and starts its own.
+	foreignAuthHits := 0
+	foreign := newForeignServer(t, func(path string, auth string) {
+		if auth != "" {
+			foreignAuthHits++
+		}
+	})
+	defer foreign.Close()
+	dir := t.TempDir()
+	stale := Descriptor{Schema: DescriptorSchema, InstanceID: "foreign",
+		Origin: foreign.URL, Token: "foreign-token", PID: os.Getpid()}
+	if err := PublishDescriptor(dir, stale); err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(testCfgModels())
+	s.Dir = dir
+	s.StartTimeout = 2 * time.Second
+	attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Shutdown(context.Background()) }()
+	if foreignAuthHits != 0 {
+		t.Fatalf("foreign listener received %d authenticated requests (must be zero: no creds forwarded)", foreignAuthHits)
+	}
+	live, err := LoadDescriptor(dir)
+	if err != nil || live.InstanceID != s.InstanceID() {
+		t.Fatalf("live descriptor missing after foreign takeover: %+v err=%v", live, err)
+	}
+}
+
+func newForeignServer(t *testing.T, handler func(path, auth string)) *httptest.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		handler(r.URL.Path, r.Header.Get("Authorization"))
+		http.NotFound(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func helperCmd(mode string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess", "--", mode)
+	cmd.Env = []string{"SPLASH_MAN_HELPER=1", "PATH=" + os.Getenv("PATH")}
+	return cmd
+}
+
+func spawnHelper(t *testing.T, mode string) *os.Process {
+	t.Helper()
+	cmd := helperCmd(mode)
+	cmd.Env = []string{"SPLASH_MAN_HELPER=1", "PATH=" + os.Getenv("PATH")}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Wait() })
+	return cmd.Process
+}
+
+func TestServiceConfigMismatchAgainstRunningManager(t *testing.T) {
+	p := writeFile(t, "captureBuffer: 0\nmodels:\n  planner:\n    cmd: stub-planner\n    metadata:\n      splash_model_id: real-planner\n")
+	cfg, err := ParseConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(cfg)
+	s.Dir = t.TempDir()
+	s.StartTimeout = 2 * time.Second
+	attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	running := s.ConfigPath()
+	if running == "" {
+		t.Fatal("service did not record its resolved config path")
+	}
+	t.Setenv(ConfigPathEnv, filepath.Join(t.TempDir(), "other.yaml"))
+	if _, err := ResolveConfigPath(running); !errors.Is(err, ErrConfigMismatch) {
+		t.Fatalf("ResolveConfigPath accepted a mismatch while a manager runs: %v", err)
+	}
+	// Same path is fine.
+	t.Setenv(ConfigPathEnv, running)
+	if _, err := ResolveConfigPath(running); err != nil {
+		t.Fatalf("matching invocation rejected: %v", err)
+	}
+}
+
+func TestServiceMissingBinaryIsActionable(t *testing.T) {
+	cfg := testCfgModels()
+	cfg.Models[0].Cmd = "definitely-not-installed-binary --offline"
+	s := NewService(cfg)
+	s.Dir = t.TempDir()
+	s.StartTimeout = time.Second
+	s.startErr = fmt.Errorf("exec: \"definitely-not-installed-binary\": executable file not found in $PATH")
+	err := s.Start(context.Background())
+	if err == nil {
+		t.Fatal("Start() accepted a missing backend binary")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "definitely-not-installed-binary") {
+		t.Fatalf("error does not name the missing binary: %v", err)
+	}
+}
+
+// --- CLI-level launcher contract ------------------------------------------
+
+func TestBuildPiArgvPreservesUserArgsAndInjectsProviderOnlyWhenAbsent(t *testing.T) {
+	user := []string{"--thinking", "off", "--model", "my-choice"}
+	got := BuildPiArgv(user, "splash-manager", "planner")
+	// User arguments survive verbatim and in order.
+	if got[0] != "--thinking" || got[1] != "off" {
+		t.Fatalf("user args reordered: %v", got)
+	}
+	// User-specified model wins; provider injected because absent.
+	if !containsArg(got, "--model") || got[indexOf(got, "--model")+1] != "my-choice" {
+		t.Fatalf("user model not preserved: %v", got)
+	}
+	if !containsArg(got, "--provider") || got[indexOf(got, "--provider")+1] != "splash-manager" {
+		t.Fatalf("provider not injected: %v", got)
+	}
+	// No duplicate injection when the user already chose both.
+	user2 := []string{"--provider", "other", "--model", "x"}
+	got2 := BuildPiArgv(user2, "splash-manager", "planner")
+	if countFlag(got2, "--provider") != 1 || countFlag(got2, "--model") != 1 {
+		t.Fatalf("duplicate injection: %v", got2)
+	}
+	if got2[indexOf(got2, "--provider")+1] != "other" {
+		t.Fatalf("user provider overwritten: %v", got2)
+	}
+}
+
+func TestLaunchEnvCarriesSecretsChildOnly(t *testing.T) {
+	d := Descriptor{Schema: 1, InstanceID: "inst-1", Origin: "http://127.0.0.1:1", Token: "tok-secret", PID: 5}
+	env := LaunchEnv(d, "planner", true, []string{"PATH=/usr/bin"}, nil)
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "SPLASH_MAN_LAUNCH=") || !strings.Contains(joined, "inst-1") {
+		t.Fatalf("launch descriptor env missing: %v", env)
+	}
+	if !strings.Contains(joined, "SPLASH_MAN_TOKEN=tok-secret") {
+		t.Fatalf("bearer env missing: %v", env)
+	}
+	// The launch JSON must round-trip the protocol fields.
+	for _, e := range env {
+		if strings.HasPrefix(e, "SPLASH_MAN_LAUNCH=") {
+			var got map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(e, "SPLASH_MAN_LAUNCH=")), &got); err != nil {
+				t.Fatalf("launch JSON invalid: %v", err)
+			}
+			if got["schema"] != float64(1) || got["instanceId"] != "inst-1" ||
+				got["origin"] != d.Origin || got["modelId"] != "planner" || got["verified"] != true {
+				t.Fatalf("launch JSON fields: %v", got)
+			}
+		}
+	}
+	// Parent environment is untouched by construction (function is pure).
+	if os.Getenv("SPLASH_MAN_TOKEN") != "" {
+		t.Fatal("test hygiene: parent leaked token")
+	}
+}
+
+func containsArg(args []string, flag string) bool { return countFlag(args, flag) >= 1 }
+
+func countFlag(args []string, flag string) int {
+	n := 0
+	for _, a := range args {
+		if a == flag {
+			n++
+		}
+	}
+	return n
+}
+
+func indexOf(args []string, flag string) int {
+	for i, a := range args {
+		if a == flag {
+			return i
+		}
+	}
+	return -1
+}
+
+// stubLlamaSwapSource is a minimal loopback stand-in for llama-swap so the
+// process-lifecycle regression can boot a real owned daemon offline.
+const stubLlamaSwapSource = `
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _json(self, body):
+        raw = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self._json('{"data":[]}')
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+addr = "127.0.0.1:0"
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "-listen" and i + 1 < len(args):
+        addr = args[i + 1]
+host, port = addr.rsplit(":", 1)
+ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
+`
+
+// TestAuthenticatedStopExitsOwnedServeProcess proves an authenticated stop
+// exits the owned daemon process itself, not merely its listener.
+func TestAuthenticatedStopExitsOwnedServeProcess(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent", "splash"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("python3 required for the stubbed llama-swap fixture: %v", err)
+	}
+	stub := filepath.Join(root, "stub-llama-swap.py")
+	if err := os.WriteFile(stub, []byte(stubLlamaSwapSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(bin, "llama-swap")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec "+python+" "+stub+" \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(home, ".pi", "agent", "splash", "llama-swap.yaml")
+	body := "captureBuffer: 0\nmodels:\n  planner:\n    cmd: python3 " + stub + " ${PORT}\n    checkEndpoint: /ready\n    metadata:\n      splash_model_id: real-planner\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"SPLASH_MAN_HELPER=1",
+		"PATH=" + bin + ":" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"LANG=C.UTF-8",
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcess", "--", "serve-foreground")
+	cmd.Env = env
+	// Nil stdio routes child output to /dev/null WITHOUT creating pipes: the
+	// daemon's own child (stub backend) would otherwise inherit the write end
+	// and keep cmd.Wait blocked after the daemon exits.
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// exited is closed when cmd.Wait returns; close broadcasts to every
+	// receiver, so the test body and the deferred cleanup can both observe
+	// completion without one consuming the only signal the other waits on.
+	// exitCode is written before close and read after receive, which orders
+	// it race-free under -race.
+	exited := make(chan struct{})
+	var exitCode int
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				code = ee.ProcessState.ExitCode()
+			} else {
+				code = -1
+			}
+		}
+		exitCode = code
+		close(exited)
+	}()
+	defer func() {
+		select {
+		case <-exited:
+		default:
+			_ = cmd.Process.Kill()
+			<-exited
+		}
+	}()
+	// Wait for the owned daemon to publish its descriptor (bounded).
+	descriptor := filepath.Join(home, ".pi", "agent", "splash", "descriptor.json")
+	deadline := time.Now().Add(15 * time.Second)
+	var d Descriptor
+	found := false
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(descriptor); err == nil {
+			if err := json.Unmarshal(raw, &d); err == nil && d.InstanceID != "" {
+				found = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !found {
+		t.Fatal("owned daemon never published a descriptor within 15s")
+	}
+	// Authenticated stop against the private descriptor.
+	req, _ := http.NewRequest("POST", d.Origin+"/manager/v1/stop", nil)
+	req.Header.Set("Authorization", "Bearer "+d.Token)
+	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+	if err != nil {
+		t.Fatalf("stop request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("stop returned %d", resp.StatusCode)
+	}
+	select {
+	case <-exited:
+		if exitCode != 0 {
+			t.Fatalf("owned daemon exited with %v after authenticated stop", exitCode)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("owned daemon process survived an authenticated stop")
+	}
+}

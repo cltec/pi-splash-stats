@@ -25,9 +25,20 @@ Keep the adapter thin: it reads Pi inputs, calls pure modules, and chooses an ou
 
 ## Behavior contract
 
-The walking skeleton registers no commands, tools, event listeners, messages, or startup notifications, and produces no output in TUI, RPC, print, or JSON modes.
+Two launch paths share one eligibility policy (`verifyEligibility`) used by both the chat path
+(`before_provider_request`) and the summary path (fetch observer):
 
-Later slices (per SPECIFICATION.md) must keep RPC, print, and JSON modes completely silent and must not add slash commands, tools, or model-visible instructions. TUI statistics render only when `ctx.mode === "tui"`, using `ctx.mode` together with `ctx.hasUI`, never `hasUI` alone.
+- **Direct launch** (plain `pi`): discovery-based stats as before; direct and headless behavior are
+  unchanged by the managed lane.
+- **Managed launch** (`splash-man pi`): the child carries `SPLASH_MAN_LAUNCH`/`SPLASH_MAN_TOKEN`.
+  Managed mode activates whenever `SPLASH_MAN_LAUNCH` is present, even when invalid — attestation
+  then always fails closed and requests pass through unchanged; they are NEVER served by direct
+  discovery. Attestation is fail-closed: credential-free hello identity match before any token use.
+
+RPC, print, and JSON modes stay completely silent in both paths and must never gain management
+effects or stats. TUI statistics render only when `ctx.mode === "tui"`, using `ctx.mode` together
+with `ctx.hasUI`, never `hasUI` alone. This slice serves one model per conversation: no model
+switching, idle unload, or reload is implemented or promised.
 
 Do not write to stdout; Pi owns the protocol streams.
 

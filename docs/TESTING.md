@@ -19,9 +19,11 @@ Node strips TypeScript types for the tests; it does not typecheck. There is no l
 | Task | Command | Runs Pi? | Network? |
 | --- | --- | --- | --- |
 | Unit, wiring, and tooling | `npm test` | No | No |
+| Go companion unit tests (race) | `go -C companion test -race ./...` | No | No |
 | Package contents | `npm run check:package` | No | No |
 | Full local check | `npm run check` | No | No |
 | End-to-end | `npm run test:e2e` | Yes | No |
+| Managed journey (fixture) | `python3 -B e2e/managed/journey.py --backend fixture --scenario launch` | Yes | No |
 | End-to-end in Docker | `./e2e/docker.sh` | Yes | Build only, when uncached |
 | One test file | `node --test test/extension.test.ts` | No | No |
 
@@ -42,6 +44,7 @@ without Pi:
 | `test/format.test.ts` | `src/format.ts` — compact-line rendering and width fallbacks. |
 | `test/ui.test.ts` | `src/ui.ts` — ownership, coalescing, throw-safe display. |
 | `test/fetch-observer.test.ts` | `src/fetch-observer.ts` — SSE parsing and scoped observer bounds. |
+| `test/manager-client.test.ts` | `src/manager-client.ts` — launch-env validation, hello-before-token attestation ordering, fail-closed handling, provider registration metadata. |
 
 The same `npm test` run contains wiring tests (`test/extension.test.ts`). They import the extension
 entry point with a type-only host dependency and inject a deliberately partial fake `ExtensionAPI`
@@ -58,6 +61,28 @@ requests and stream events through the real adapter and assert:
   clears the display without an unhandled rejection; a failed discovery leaves the request unenriched.
 
 Wiring tests must not launch Pi. That is the e2e and verification-harness layers' job.
+
+## Go companion suite
+
+The `companion/` Go module is tested separately and offline: `go -C companion test -race ./...
+(colocated `*_test.go`, stdlib testing only, `t.TempDir()`/`t.Setenv` isolation, no wall-clock timing
+assertions). It is not part of `npm test` or `npm run check`; run it explicitly whenever companion
+source changes. Tests never install binaries, download models, or touch a live Splash service;
+fixtures are synthetic loopback children and test-binary self re-exec.
+
+## Managed journey lane
+
+`e2e/managed/journey.py --backend fixture --scenario launch` is the real-user-path proof for the
+managed lane: pinned Pi (baseline from `scripts/quality.json`, selected through an explicit absolute
+`PI_BIN` when set), the packed extension loaded through temporary settings, a freshly built Go
+`splash-man`, actual llama-swap v286, and a synthetic Splash HTTP child at the server boundary.
+Fixture mode replaces ONLY the Splash server child; it is bounded local-fixture evidence, not GPU or
+real-Splash qualification. Pins are verified before anything runs; a missing or incompatible
+prerequisite is BLOCKED (exit 2), never PASS. The lane keeps its own isolation rules in
+[`e2e/managed/AGENTS.md`](../e2e/managed/AGENTS.md): dedicated temporary HOME/agent/workdir outside
+the repo, explicit environment allowlist, loopback-only traffic, owned-process tracking with
+proof-based teardown, and sanitized schema-1 evidence that is never committed. It is run explicitly,
+not by `npm test`, `npm run check`, or `npm run test:e2e`.
 
 ## Live generation rate coverage
 

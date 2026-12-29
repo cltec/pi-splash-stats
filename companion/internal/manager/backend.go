@@ -1,0 +1,648 @@
+package manager
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// DefaultOutputCeiling is the default Pi client output ceiling (design: 32768).
+const DefaultOutputCeiling = 32768
+
+// UpstreamKeyEnv is the environment macro name the private snapshot uses for
+// the manager-generated upstream credential. The macro value lives only in the
+// owned child's environment; it never appears in argv, logs, or the snapshot.
+const UpstreamKeyEnv = "SPLASH_MAN_UPSTREAM_KEY"
+
+// SnapshotFileName is the private, manager-generated config snapshot name.
+const SnapshotFileName = "llama-swap.snapshot.yaml"
+
+// ErrAlreadyRunning reports Start on a backend that already owns a process.
+var ErrAlreadyRunning = errors.New("backend already owns a running process")
+
+// errRedirect is returned (never followed) for any redirect from the backend.
+var errRedirect = errors.New("refusing redirect from managed backend")
+
+// RunningEntry is one entry of llama-swap's authenticated GET /running.
+type RunningEntry struct {
+	Model string
+	State string
+	Proxy string // expanded proxy target (http://localhost:<port> in v286)
+	Cmd   string
+}
+
+// Capabilities are the runtime capability fields reported by the actual
+// upstream (never inferred from names): context window, input modalities, and
+// reasoning support, plus the manager-computed fingerprint binding them.
+type Capabilities struct {
+	ContextWindow int      `json:"contextWindow"`
+	Input         []string `json:"input"`
+	Reasoning     bool     `json:"reasoning"`
+	Fingerprint   string   `json:"fingerprint"`
+}
+
+// VerifiedModel is the identity proof for a ready managed model: exact Splash
+// ID confirmed against the actual upstream, with observed work counts and the
+// upstream-reported capability fields.
+type VerifiedModel struct {
+	ID             string         // canonical picker ID
+	SplashModelID  string         // expected real Splash ID, confirmed upstream
+	ActiveRequests int            // native Splash active_requests; -1 when unknown
+	Status         map[string]any // raw upstream /status snapshot
+	ModelIDs       []string       // IDs advertised by the upstream catalog
+	Capabilities   *Capabilities  // nil until the upstream reports them
+}
+
+// CapabilityFingerprint binds the verified capability fields into a stable
+// hex digest shared by the manager and the extension (X-Splash-Man-Model-Fingerprint).
+func CapabilityFingerprint(splashID string, contextWindow int, input []string, reasoning bool, maxTokens int) string {
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%t|%d", splashID, contextWindow, strings.Join(input, ","), reasoning, maxTokens)))
+	return hex.EncodeToString(h[:])
+}
+
+// Backend owns one llama-swap process launched from a manager-rendered private
+// snapshot. All inference goes through this backend's loopback origin; passive
+// identity observation dials the expanded proxy target directly, without
+// forwarding any credential.
+type Backend struct {
+	cfg *Config
+
+	// RuntimeDir is the private runtime directory (0700) holding the snapshot
+	// and descriptor. Defaults to $HOME/.pi/agent/splash.
+	RuntimeDir string
+	// SwapBin is the llama-swap executable name/path; launched as argv, never
+	// through a shell. Defaults to "llama-swap" resolved from PATH.
+	SwapBin string
+
+	origin     string
+	token      string
+	client     *http.Client
+	proc       *exec.Cmd
+	launch     func(ctx context.Context, argv []string, env []string) (*exec.Cmd, error)
+	readyProbe func(ctx context.Context, origin string) error
+
+	startTimeout time.Duration
+	stopTimeout  time.Duration
+}
+
+// NewBackend prepares a backend from a validated config. It generates the
+// private upstream credential and validates the config contract.
+func NewBackend(cfg *Config) *Backend {
+	token, err := randomHex(32)
+	if err != nil {
+		// randomHex only fails if the system CSPRNG fails; that is fatal.
+		panic(fmt.Sprintf("cannot generate upstream credential: %v", err))
+	}
+	b := &Backend{
+		cfg:          cfg,
+		token:        token,
+		client:       loopbackClient(),
+		startTimeout: 20 * time.Second,
+		stopTimeout:  5 * time.Second,
+	}
+	if cfg != nil {
+		_ = cfg.Validate()
+	}
+	return b
+}
+
+// Origin returns the loopback origin of the running backend, or "" before
+// Start.
+func (b *Backend) Origin() string { return b.origin }
+
+// renderSnapshot renders the private, manager-controlled snapshot document.
+// JSON is YAML-compatible; the shape is strict: manager-controlled apiKeys
+// macro, captures disabled, no peers/selectors/hooks, /ready checks, exact
+// per-model metadata, and useModelName only when configured.
+func renderSnapshot(cfg *Config, keyEnv string, startPort int) ([]byte, error) {
+	if cfg == nil {
+		return nil, errors.New("snapshot requires a config")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	models := make(map[string]any, len(cfg.Models))
+	for _, m := range cfg.Models {
+		entry := map[string]any{
+			"cmd":           m.Cmd,
+			"checkEndpoint": endpointOrDefault(m.CheckEndpoint),
+			"metadata":      map[string]any{"splash_model_id": m.SplashModelID},
+			// Manager-controlled per model (v286 api-keys-and-auth): stops
+			// llama-swap from forwarding the private upstream credential to
+			// the Splash child. Never sourced from user YAML.
+			"disablePassthroughAuth": true,
+		}
+		if m.UseModelName != "" {
+			entry["useModelName"] = m.UseModelName
+		}
+		models[m.ID] = entry
+	}
+	doc := map[string]any{
+		"apiKeys":       []any{"${env." + keyEnv + "}"},
+		"captureBuffer": 0,
+		"models":        models,
+	}
+	if cfg.HealthCheckTimeout > 0 {
+		doc["healthCheckTimeout"] = cfg.HealthCheckTimeout
+	}
+	if startPort > 0 {
+		doc["startPort"] = startPort
+	}
+	raw, err := json.Marshal(doc) // Go marshals map keys sorted: deterministic
+	if err != nil {
+		return nil, fmt.Errorf("cannot encode snapshot: %w", err)
+	}
+	return append(raw, '\n'), nil
+}
+
+func endpointOrDefault(ep string) string {
+	if strings.TrimSpace(ep) == "" {
+		return "/ready"
+	}
+	return ep
+}
+
+// Start renders the private snapshot, spawns the owned llama-swap process as
+// argv (no shell), and waits for the listener to become usable.
+func (b *Backend) Start(ctx context.Context) error {
+	if b.proc != nil {
+		return ErrAlreadyRunning
+	}
+	dir := b.runtimeDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("cannot create runtime directory %s: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("cannot secure runtime directory %s: %w", dir, err)
+	}
+	snapshot, err := renderSnapshot(b.cfg, UpstreamKeyEnv, b.cfg.StartPort)
+	if err != nil {
+		return err
+	}
+	snapshotPath := filepath.Join(dir, SnapshotFileName)
+	if err := writePrivateFile(snapshotPath, snapshot); err != nil {
+		return fmt.Errorf("cannot write private snapshot %s: %w", snapshotPath, err)
+	}
+	port, err := pickFreePort()
+	if err != nil {
+		return fmt.Errorf("cannot allocate a private loopback port: %w", err)
+	}
+	bin := b.SwapBin
+	if bin == "" {
+		bin = "llama-swap"
+	}
+	argv := []string{bin, "-config", snapshotPath, "-listen", fmt.Sprintf("127.0.0.1:%d", port)}
+	env := b.childEnv(dir)
+	launch := b.launch
+	if launch == nil {
+		launch = defaultLaunch
+	}
+	cmd, err := launch(ctx, argv, env)
+	if err != nil {
+		return fmt.Errorf("cannot launch %s: %w", bin, err)
+	}
+	if cmd.Process == nil {
+		// defaultLaunch sets SysProcAttr; a custom seam may not. Ensure the
+		// child cannot outlive us unexpectedly.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("cannot start %s: %w", bin, err)
+	}
+	b.proc = cmd
+	b.origin = fmt.Sprintf("http://127.0.0.1:%d", port)
+	probe := b.readyProbe
+	if probe == nil {
+		probe = b.waitReady
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, b.startTimeout)
+	defer cancel()
+	if err := probe(probeCtx, b.origin); err != nil {
+		b.killGroup(syscall.SIGKILL)
+		_ = cmd.Wait()
+		b.proc = nil
+		b.origin = ""
+		return fmt.Errorf("backend did not become ready at %s: %w", b.origin, err)
+	}
+	return nil
+}
+
+// Stop drains nothing by itself: it signals the owned process group, waits a
+// bounded time, escalates to SIGKILL, and reaps. It never signals unrelated
+// processes and never touches a discovered PID from a stale descriptor.
+func (b *Backend) Stop(_ context.Context) error {
+	if b.proc == nil {
+		return nil
+	}
+	cmd := b.proc
+	b.killGroup(syscall.SIGTERM)
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+		b.proc = nil
+		b.origin = ""
+		return nil
+	case <-time.After(b.stopTimeout):
+	}
+	b.killGroup(syscall.SIGKILL)
+	select {
+	case <-exited:
+		b.proc = nil
+		b.origin = ""
+		return nil
+	case <-time.After(b.stopTimeout):
+		return fmt.Errorf("owned backend process %d did not exit after SIGKILL", cmd.Process.Pid)
+	}
+}
+
+func (b *Backend) killGroup(sig syscall.Signal) {
+	if b.proc == nil || b.proc.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-b.proc.Process.Pid, sig) // negative PID = process group
+}
+
+// childEnv builds the explicit allowlisted environment for the owned child:
+// PATH for binary resolution, HOME pinned to the private runtime directory
+// (isolating child state), and the manager-generated upstream credential.
+// No ambient provider/cloud credentials are inherited.
+func (b *Backend) childEnv(homeDir string) []string {
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + homeDir,
+		UpstreamKeyEnv + "=" + b.token,
+	}
+}
+
+func (b *Backend) runtimeDir() string {
+	if b.RuntimeDir != "" {
+		return b.RuntimeDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, ".pi", "agent", "splash")
+}
+
+func defaultLaunch(_ context.Context, argv []string, env []string) (*exec.Cmd, error) {
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd, nil
+}
+
+// waitReady polls the authenticated catalog until the listener serves or the
+// context deadline expires.
+func (b *Backend) waitReady(ctx context.Context, _ string) error {
+	deadline := time.Now().Add(20 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		_, _, lastErr = b.do(ctx, http.MethodGet, "/v1/models", nil, true)
+		if lastErr == nil {
+			return nil
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("timeout")
+	}
+	return lastErr
+}
+
+func pickFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		return 0, err
+	}
+	return port, nil
+}
+
+func writePrivateFile(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
+// loopbackClient returns an HTTP client that pins dials to loopback IPs,
+// resolves "localhost" to 127.0.0.1, and refuses every redirect.
+func loopbackClient() *http.Client {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if host == "localhost" {
+				host = "127.0.0.1"
+			}
+			ip := net.ParseIP(host)
+			if ip == nil || !ip.IsLoopback() {
+				return nil, fmt.Errorf("refusing non-loopback dial target %q", addr)
+			}
+			d := net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		},
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errRedirect
+		},
+	}
+}
+
+// get performs an authenticated GET against the backend origin.
+func (b *Backend) get(ctx context.Context, path string) (int, []byte, error) {
+	return b.do(ctx, http.MethodGet, path, nil, true)
+}
+
+// getAnon performs an unauthenticated GET (passive upstream observation).
+func (b *Backend) getAnon(ctx context.Context, url string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := readCapped(resp.Body, maxErrorBody)
+	return resp.StatusCode, body, err
+}
+
+const maxErrorBody = 64 * 1024
+
+func readCapped(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit))
+	if len(data) == 0 && err == nil {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (b *Backend) do(ctx context.Context, method, path string, body []byte, authed bool) (int, []byte, error) {
+	url := b.origin + path
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if authed {
+		req.Header.Set("Authorization", "Bearer "+b.token)
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := readCapped(resp.Body, maxErrorBody)
+	if err != nil {
+		return resp.StatusCode, data, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return resp.StatusCode, data, fmt.Errorf("%s %s returned %d: %s", method, path, resp.StatusCode, truncate(string(data), 200))
+	}
+	return resp.StatusCode, data, nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+// Running returns llama-swap's authenticated running-state list.
+func (b *Backend) Running(ctx context.Context) ([]RunningEntry, error) {
+	_, data, err := b.get(ctx, "/running")
+	if err != nil {
+		return nil, fmt.Errorf("cannot read /running from %s: %w", b.origin, err)
+	}
+	var doc struct {
+		Running []struct {
+			Model string `json:"model"`
+			State string `json:"state"`
+			Proxy string `json:"proxy"`
+			Cmd   string `json:"cmd"`
+		} `json:"running"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("malformed /running response: %w", err)
+	}
+	out := make([]RunningEntry, 0, len(doc.Running))
+	for _, r := range doc.Running {
+		out = append(out, RunningEntry{Model: r.Model, State: r.State, Proxy: r.Proxy, Cmd: r.Cmd})
+	}
+	return out, nil
+}
+
+// WarmModel performs the intentional load of one model via the tagged
+// /upstream/<id>/ready route. This is the only path that may start a model;
+// passive observation never uses tagged routes.
+func (b *Backend) WarmModel(ctx context.Context, canonicalID string) error {
+	if !canonicalIDPattern.MatchString(canonicalID) {
+		return fmt.Errorf("model id %q is not canonical", canonicalID)
+	}
+	_, _, err := b.get(ctx, "/upstream/"+canonicalID+"/ready")
+	if err != nil {
+		return fmt.Errorf("warming model %q via tagged ready route: %w", canonicalID, err)
+	}
+	return nil
+}
+
+// VerifyReadyModel confirms the exact ready identity of canonicalID against
+// the actual upstream: authenticated /running for the expanded proxy target,
+// then passive unauthenticated direct loopback GET /ready, /status, and
+// /v1/models on that target. No credential is forwarded to the Splash child.
+func (b *Backend) VerifyReadyModel(ctx context.Context, canonicalID, expectedSplashID string) (VerifiedModel, error) {
+	vm := VerifiedModel{ID: canonicalID, ActiveRequests: -1}
+	if !canonicalIDPattern.MatchString(canonicalID) {
+		return vm, fmt.Errorf("model id %q is not canonical", canonicalID)
+	}
+	entries, err := b.Running(ctx)
+	if err != nil {
+		return vm, err
+	}
+	var proxy string
+	for _, e := range entries {
+		if e.Model == canonicalID {
+			if e.State != "ready" {
+				return vm, fmt.Errorf("model %q state is %q, want ready", canonicalID, e.State)
+			}
+			proxy = e.Proxy
+			break
+		}
+	}
+	if proxy == "" {
+		return vm, fmt.Errorf("model %q is not running (no /running entry)", canonicalID)
+	}
+	if err := ValidateOrigin(proxy); err != nil {
+		return vm, fmt.Errorf("model %q proxy target invalid: %w", canonicalID, err)
+	}
+	base := strings.TrimRight(proxy, "/")
+	// Passive readiness: direct loopback, no credentials, no redirects.
+	if code, _, err := b.getAnon(ctx, base+"/ready"); err != nil {
+		return vm, fmt.Errorf("upstream %s /ready observation failed: %w", canonicalID, err)
+	} else if code != 200 {
+		return vm, fmt.Errorf("upstream %s /ready returned %d", canonicalID, code)
+	}
+	// Passive native status: exact Splash model identity + work count.
+	code, data, err := b.getAnon(ctx, base+"/status")
+	if err != nil {
+		return vm, fmt.Errorf("upstream %s /status observation failed: %w", canonicalID, err)
+	}
+	if code != 200 {
+		return vm, fmt.Errorf("upstream %s /status returned %d", canonicalID, code)
+	}
+	var status map[string]any
+	if err := json.Unmarshal(data, &status); err != nil {
+		return vm, fmt.Errorf("upstream %s /status is not JSON: %w", canonicalID, err)
+	}
+	vm.Status = status
+	observedID := splashStatusModelID(status)
+	if observedID == "" {
+		return vm, fmt.Errorf("upstream %s /status does not report a model identity", canonicalID)
+	}
+	if observedID != expectedSplashID {
+		return vm, fmt.Errorf("upstream %s reports model %q, want %q", canonicalID, observedID, expectedSplashID)
+	}
+	vm.SplashModelID = expectedSplashID
+	if v, ok := status["active_requests"]; ok {
+		if f, ok := v.(float64); ok && f >= 0 {
+			vm.ActiveRequests = int(f)
+		}
+	}
+	// Passive catalog: exact Splash ID with splash ownership.
+	code, data, err = b.getAnon(ctx, base+"/v1/models")
+	if err != nil {
+		return vm, fmt.Errorf("upstream %s catalog observation failed: %w", canonicalID, err)
+	}
+	if code != 200 {
+		return vm, fmt.Errorf("upstream %s catalog returned %d", canonicalID, code)
+	}
+	var catalog struct {
+		Data []struct {
+			ID            string   `json:"id"`
+			OwnedBy       string   `json:"owned_by"`
+			ContextLength *int     `json:"context_length"`
+			Modalities    []string `json:"modalities"`
+			Reasoning     *bool    `json:"reasoning"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &catalog); err != nil {
+		return vm, fmt.Errorf("upstream %s catalog is not JSON: %w", canonicalID, err)
+	}
+	found := false
+	for _, m := range catalog.Data {
+		vm.ModelIDs = append(vm.ModelIDs, m.ID)
+		if m.ID == expectedSplashID {
+			if m.OwnedBy != "splash" {
+				return vm, fmt.Errorf("upstream %s advertises %q with owner %q, want splash", canonicalID, m.ID, m.OwnedBy)
+			}
+			if m.ContextLength != nil && len(m.Modalities) > 0 && m.Reasoning != nil {
+				input := m.Modalities
+				maxTokens := DefaultOutputCeiling
+				vm.Capabilities = &Capabilities{
+					ContextWindow: *m.ContextLength,
+					Input:         append([]string{}, input...),
+					Reasoning:     *m.Reasoning,
+					Fingerprint:   CapabilityFingerprint(expectedSplashID, *m.ContextLength, input, *m.Reasoning, maxTokens),
+				}
+			}
+			found = true
+		}
+	}
+	if !found {
+		return vm, fmt.Errorf("upstream %s catalog does not advertise model %q", canonicalID, expectedSplashID)
+	}
+	return vm, nil
+}
+
+// splashStatusModelID extracts the instance model identity from an actual
+// Splash /status document (top-level "model" or nested "instance.model").
+func splashStatusModelID(status map[string]any) string {
+	if v, ok := status["model"].(string); ok && v != "" {
+		return v
+	}
+	if instance, ok := status["instance"].(map[string]any); ok {
+		if v, ok := instance["model"].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// ProxyChat streams one chat completion through the backend, copying the
+// response body byte-for-byte (SSE pass-through) and propagating cancellation.
+// It never captures or stores bodies.
+func (b *Backend) ProxyChat(ctx context.Context, payload []byte, w io.Writer) error {
+	if b.origin == "" {
+		return errors.New("backend has no origin (Start first)")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.origin+"/v1/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+b.token)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("chat request to %s failed: %w", b.origin, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, _ := readCapped(resp.Body, maxErrorBody)
+		return fmt.Errorf("chat request returned %d: %s", resp.StatusCode, truncate(string(body), 200))
+	}
+	// Pass-through copy: cancellation of ctx aborts the copy and cancels the
+	// upstream request via the request context.
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		return fmt.Errorf("chat stream interrupted: %w", err)
+	}
+	return nil
+}
