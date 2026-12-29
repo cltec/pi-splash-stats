@@ -15,6 +15,7 @@ Source: `package.json` and the repository scripts. No lint, typecheck, or build 
 | Package allowlist check | `npm run check:package` | Asserts `npm pack` contents |
 | Full local check | `npm run check` | `npm test && npm run check:package` |
 | End-to-end (real Pi) | `npm run test:e2e` | Separate; checkout RPC, headless JSON, and packed archive |
+| Managed lane in CI (Linux) | CI job `managed`, locally `act -j managed` | Go race tests, harness tests, and the managed journey with pinned Pi and llama-swap; see `docs/TESTING.md` |
 | Single test file | `node --test test/extension.test.ts` | Replace with the file you are changing |
 
 - `npm test` and `npm run check:package` need no dependency installation.
@@ -47,10 +48,11 @@ Source: `package.json` and the repository scripts. No lint, typecheck, or build 
 
 ## Invariants
 
-- The example makes no network requests, reads no configuration, and creates no persistent resources. Adding any of these is a design change, not a casual edit.
+- **Direct Splash** (unchanged): no network beyond the detected Splash endpoint, no persistent state, and silence outside the TUI.
+- **Managed Splash** (a session started by `splash-man pi`): the extension also sends authenticated loopback-only traffic to the Splash Manager and reads its runtime descriptor. The extension itself still creates no persistent resources; the separately installed Splash Manager owns those. Widening either mode is a design change, not a casual edit.
 - `src/index.ts` is thin Pi wiring. Pure logic lives elsewhere and is tested directly.
 - The starter imports host types with `import type`. A runtime import from a Pi host peer is legitimate because Pi supplies it; the type-only starter import keeps unit tests fake-friendly. Host packages stay peer dependencies, and adding any npm dependency is a reviewed decision.
-- The extension is a silent walking skeleton: `src/index.ts` registers no commands, tools, messages, or startup notifications and produces no output in TUI, RPC, print, or JSON modes. Statistics behavior arrives in later slices; do not add user-visible behavior before its slice lands.
+- The extension registers no commands or tools. Statistics render in the TUI only; do not add user-visible behavior before its slice lands.
 - When later slices render stats in the TUI, use `ctx.mode === "tui"` (not `ctx.hasUI` alone) and keep RPC, print, and JSON modes completely silent per SPECIFICATION.md section 8.4.
 - Tests are offline and deterministic. `npm test` may use temporary filesystem fixtures and isolated local Node child processes for the release CLI; it must not launch Pi, run `npm pack`, or use the network. E2E is the only layer that launches Pi.
 - E2E uses a temporary home, config directory, and working directory; passes an explicit environment allowlist; makes no provider calls; bounds shutdown; cleans up; and writes only a sanitized schema-1 result (default `artifacts/e2e-result.json`, or `E2E_RESULT_PATH`).

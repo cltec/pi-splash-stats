@@ -3,6 +3,27 @@
 Notable changes to this project. Entries are grouped by release; the latest is listed first.
 This repository follows [Keep a Changelog](https://keepachangelog.com/) for entry style.
 
+## [Unreleased]
+
+### Added
+
+- Managed launch lane (slice 1): the `splash-man` Go companion (`companion/`, built separately,
+  standard library only, nothing auto-installed) supervises one verified Splash model behind an
+  authenticated loopback manager. `splash-man pi` launches Pi on that model with managed TUI
+  statistics; `splash-man status`/`stop` observe and drain the owned process. The extension attaches
+  a managed attestation (instance identity checked before any credential use) when launched by the
+  companion; direct launch, headless JSON, RPC, and print behavior are unchanged. This slice serves
+  a single model: no model switching, idle unload, or reload yet.
+- Managed fixture journey (`e2e/managed/journey.py`) driving real pinned Pi, the packed extension,
+  a freshly built manager, and real llama-swap v286 with a synthetic Splash child at the server
+  boundary (fixture mode replaces only the Splash server child; it is not GPU qualification).
+
+### Fixed
+
+- Managed chat and summaries send credentials only on the verified loopback connection.
+  The manager rechecks the live model before forwarding and declines to stop when native
+  idle status cannot be verified.
+
 ## [0.4.1]
 
 ### Fixed

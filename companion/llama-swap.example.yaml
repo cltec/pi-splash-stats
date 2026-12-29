@@ -1,0 +1,25 @@
+# splash-man supported llama-swap config subset (v286).
+#
+# Strictly validated by the manager: block style only, no anchors, block
+# scalars, or flow collections; captures disabled; Splash entries only.
+# Copy to ~/.pi/agent/splash/llama-swap.yaml (or point PI_SPLASH_SWAP_CONFIG
+# at your file). The manager never writes this file.
+#
+# Credential note: reference secrets through environment macros, never literal
+# keys in argv. Export the macro before running splash-man.
+apiKeys:
+  - "${env.SPLASH_MAN_UPSTREAM_KEY}"
+captureBuffer: 0
+healthCheckTimeout: 15
+startPort: 5800
+models:
+  planner:
+    cmd: splash serve planner --offline
+    checkEndpoint: /ready
+    metadata:
+      splash_model_id: splash-planner-model
+  implementer:
+    cmd: splash serve implementer --offline
+    checkEndpoint: /ready
+    metadata:
+      splash_model_id: splash-implementer-model

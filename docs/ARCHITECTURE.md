@@ -66,6 +66,8 @@ of its own and retains no state after shutdown.
 | `src/format.ts` | Compact-line rendering: bar, percent, count, rate, ETA, with width fallbacks (SPECIFICATION §8.2). | Compute statistics. |
 | `src/ui.ts` | Working-message and widget ownership, update coalescing (≤10/sec), and throw-safe display (SPECIFICATION §8.1, §8.3, §10.3). | Compute statistics or format raw numbers. |
 | `src/fetch-observer.ts` | A scoped global `fetch` observer and SSE parser used for compaction and branch summaries, which do not fire the provider hooks (SPECIFICATION §10.2). See ADR 0002. | Enrich requests or render. |
+| `src/manager-client.ts` | Pure managed-launch support: validates `SPLASH_MAN_LAUNCH`/`SPLASH_MAN_TOKEN`, performs fail-closed attestation against the manager (hello identity check before any credential use), and builds the managed provider registration. | Import Pi, render, or fall back to discovery. |
+| `companion/` | The separate `splash-man` Go companion (Go 1.25, standard library only): config parsing, runtime descriptor ownership, owned llama-swap supervisor, authenticated loopback manager, and the `start`/`status`/`stop`/`pi` CLI. Built independently; never installed or downloaded by the extension. | Ship inside the npm package or run during `npm test`. |
 | `package.json` | Metadata, scripts, Pi entry-point manifest (`pi.extensions: ["./src/index.ts"]`), and package allowlist. | Contain runtime dependencies. |
 | `scripts/quality.json` | Pin the Pi version used by e2e and CI. | Configure the extension at runtime. |
 
@@ -145,6 +147,34 @@ counts or mix concurrent streams (SPECIFICATION §9).
 discovery, disposed }`. `RequestState` (in `progress.ts`) = `{ id, runtimeGeneration,
 selectionGeneration, endpoint, modelId, provider, api, phase, prefill, prefillSnap, generation,
 generationStarted, finalized }`.
+
+## Managed launch lane (slice 1)
+
+When Pi is launched by `splash-man pi`, the child receives `SPLASH_MAN_LAUNCH` (child-only JSON:
+`{schema, instanceId, origin, modelId, verified}`) and `SPLASH_MAN_TOKEN`. The extension detects
+managed mode from that environment variable alone:
+
+- `src/manager-client.ts` validates the launch descriptor and registers the model with its verified
+  capabilities and a nonsecret API-key marker. For a managed request, `src/pinned-fetch.ts` matches a
+  credential-free `/manager/v1/hello` on one direct loopback connection before sending the bearer
+  on that same connection. It does not follow redirects, use a proxy, or reconnect if the socket
+  closes. Chat and summary requests carry the verified model fingerprint; a failed connection check
+  blocks the managed request rather than falling back to direct discovery.
+- The managed provider is registered at load; a single eligibility policy (`verifyEligibility`)
+  serves both the chat path (provider hooks) and the summary path (fetch observer), so managed
+  attestation gates enrichment identically on both transports. Direct discovery is untouched when
+  the extension is not managed.
+- Rendering stays gated on `ctx.mode === "tui"`; RPC, print, and JSON modes remain completely silent
+  whether managed or direct.
+
+Boundary of this slice: exactly one verified model per conversation. The manager forwards chat
+completions byte-for-byte (SSE fields intact, cancellation propagated, bodies never captured), but
+there is no model switching, idle unload, or reload yet — those arrive in later slices and must not
+be promised by docs or UI.
+
+The companion is a separate binary with its own build (`go -C companion ...`); the npm package does
+not contain it, does not install it, and does not require it. Direct Pi launch keeps the existing
+discovery-based path unchanged.
 
 ## Loading and packaging
 

@@ -91,6 +91,31 @@ The prefill progress bar renders in ribbon style (`▬`/`─`) by default. Set
 style (`█`/`░`); `1` or any other value keeps the ribbon style. The value is read when the
 extension loads.
 
+## Managed launch (optional Go companion)
+
+This repository also ships a separately built Go companion, `splash-man`, under
+[`companion/`](companion/). It is a distinct binary: the Pi extension has no runtime dependency on
+it, nothing installs or downloads it automatically, and launching Pi directly (or running headless)
+never requires it. Direct-launch and headless behavior are unchanged by the companion.
+
+The companion owns a supervised llama-swap process and presents one verified Splash model to Pi:
+
+1. Configure one Splash entry in `~/.pi/agent/splash/llama-swap.yaml` (or point
+   `PI_SPLASH_SWAP_CONFIG` at an absolute path). See [`companion/llama-swap.example.yaml`](companion/llama-swap.example.yaml).
+2. Run `splash-man pi ...`. The companion starts its owned llama-swap, verifies the model's
+   readiness, exact Splash ID, owner, and capability fields through the authenticated manager before
+   registering the provider, then launches Pi. Your own Pi arguments are preserved verbatim;
+   `--provider`/`--model` are filled in only when absent. Exit status follows Pi; closing Pi never
+   stops the manager.
+3. `splash-man status` reports phase and model state. `splash-man stop` waits for the owned backend
+   to report it is idle. If it stays busy or its status cannot be verified in time, stop fails and
+   leaves the manager running.
+
+While a managed request is in flight, the extension shows the same TUI statistics as a direct
+launch. This slice serves exactly one model per conversation: there is no model switching, idle
+unload, or reload yet. Authentication is loopback-only; the private llama-swap credential never
+reaches the Splash child, and inference bodies are never captured.
+
 ## Remove
 
 Use `pi remove` with the same source string you installed from. Pi matches sources exactly, so
@@ -113,6 +138,7 @@ nothing to remove.
 | Package check | `npm run check:package` | Asserts the `npm pack` contents. |
 | Full local check | `npm run check` | `npm test && npm run check:package`. |
 | End-to-end | `npm run test:e2e` | Real Pi: checkout RPC, headless JSON, packed archive. |
+| Managed journey (fixture) | `act -j managed` | Linux only: CI job `managed`, or [`act`](docs/TESTING.md#running-the-lane) locally. Not part of `npm test`. |
 | End-to-end in Docker | `./e2e/docker.sh` | Same checks; no host Pi or Node.js needed. |
 | One test file | `node --test test/extension.test.ts` | Replace with the file you are changing. |
 

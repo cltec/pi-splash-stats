@@ -74,3 +74,93 @@ jobs:
           path: artifacts/e2e-result.json
           if-no-files-found: warn
           retention-days: 7
+
+  managed:
+    name: Managed Splash journey
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: false
+
+      - name: Splash Manager tests
+        run: go -C companion test -race ./...
+
+      - name: Journey harness tests
+        run: python3 -B -m unittest discover -s e2e/managed -p '*_test.py'
+
+      - name: Pinned transport tests
+        run: node --test --test-timeout=5000 e2e/managed/pinned-fetch.test.ts
+
+      - name: Read the exact Pi baseline
+        id: baseline
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          import { validatePiVersion } from './scripts/release.mjs';
+          const { piVersion } = JSON.parse(readFileSync('scripts/quality.json', 'utf8'));
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${validatePiVersion(piVersion)}\n`);
+          NODE
+
+      - name: Install pinned Pi outside the checkout
+        env:
+          PI_VERSION: ${{ steps.baseline.outputs.version }}
+        run: |
+          set -euo pipefail
+          install_dir="$RUNNER_TEMP/pi-host"
+          npm install --prefix "$install_dir" --ignore-scripts --no-audit --no-fund \
+            "@earendil-works/pi-coding-agent@$PI_VERSION"
+          test -x "$install_dir/node_modules/.bin/pi"
+          printf 'PI_BIN=%s\n' "$install_dir/node_modules/.bin/pi" >> "$GITHUB_ENV"
+
+      - name: Install pinned llama-swap
+        env:
+          LLAMA_SWAP_SHA256: b92b461f4b2603f894e916acddfb6199b47a742407bcfde4354c130b0c237d1a
+        run: |
+          set -euo pipefail
+          install_dir="$RUNNER_TEMP/llama-swap"
+          mkdir -p "$install_dir"
+          curl -fsSL -o "$install_dir/llama-swap.tar.gz" \
+            https://github.com/mostlygeek/llama-swap/releases/download/v286/llama-swap_286_linux_amd64.tar.gz
+          echo "$LLAMA_SWAP_SHA256  $install_dir/llama-swap.tar.gz" | sha256sum --check --strict
+          tar -xzf "$install_dir/llama-swap.tar.gz" -C "$install_dir" llama-swap
+          printf 'LLAMA_SWAP_BIN=%s\n' "$install_dir/llama-swap" >> "$GITHUB_ENV"
+
+      - name: Build splash-man and pack the extension
+        run: |
+          set -euo pipefail
+          # No VCS stamping: under act a linked worktree has no reachable git directory.
+          go -C companion build -buildvcs=false -o "$RUNNER_TEMP/splash-man/splash-man" ./cmd/splash-man
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --pack-destination "$RUNNER_TEMP/package"
+          archives=("$RUNNER_TEMP"/package/*.tgz)
+          test "${#archives[@]}" -eq 1
+          printf 'SPLASH_MAN_BIN=%s\n' "$RUNNER_TEMP/splash-man/splash-man" >> "$GITHUB_ENV"
+          printf 'PACKAGE_ARCHIVE=%s\n' "${archives[0]}" >> "$GITHUB_ENV"
+
+      - name: Managed launch journey
+        run: |
+          SPLASH_JOURNEY_EVIDENCE_DIR="$RUNNER_TEMP/journey-evidence" \
+            python3 -B e2e/managed/journey.py --backend fixture --scenario launch
+
+      - name: Preserve sanitized journey evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-journey
+          path: ${{ runner.temp }}/journey-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 7
