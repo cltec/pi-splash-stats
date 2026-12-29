@@ -16,16 +16,28 @@ behavior here until its slice lands.
 
 ## Invariants
 
+- Linux only: run it through CI or `act -j managed`. Elsewhere the journey FAILs
+  with that instruction; there is no fallback.
 - Pins are verified before anything runs; a missing or incompatible prerequisite
-  is BLOCKED (exit 2), never PASS. `PI_BIN`/`LLAMA_SWAP_BIN` overrides must be
-  absolute paths.
+  is FAIL (exit 1), never PASS or a skip. `PI_BIN` and `LLAMA_SWAP_BIN` are
+  required; `SPLASH_MAN_BIN` and `PACKAGE_ARCHIVE` select prebuilt artifacts.
+  All are absolute paths.
 - Dedicated temporary HOME, Pi agent dir, workdir, and evidence dir per run;
   explicit environment allowlist; never spread `process.env`/`os.environ` into
   children. No provider credentials; loopback traffic only; no live Splash
   service, model store, or registry access.
-- Owned-process hygiene: every spawned pid is tracked and reaped/killed in
-  `finally`; the journey never signals anything it does not own and never uses a
-  descriptor PID as signal authority.
+- A process counts as gone only once the harness has reaped it; a process
+  listing is diagnostic, never proof. The harness is a child subreaper
+  (`reaper.py`), so detached descendants reparent to it, and cleanup passes only
+  when `waitpid(-1)` answers ECHILD within a bound. A survivor, a timeout or an
+  exception is FAIL.
+- Forced recovery (after a failed natural Stop) signals only PIDs in the
+  harness's own kernel child list, never a descriptor PID, and never turns the
+  failure into a pass.
+- Pi is typed at only after its footer is drawn (`wait_pi_ready`); quiet output
+  is not readiness.
+- `splash-man pi` drops the harness's offline variables from Pi's environment, so
+  `pi` on the journey's PATH is a shim that restores them.
 - Assertions observe actual behavior: stats text in the PTY capture, fixture
   request records (paths, model, credential/header PRESENCE only), descriptor
   instance stability across reopen, stopped phase and removed descriptor after
@@ -37,7 +49,9 @@ behavior here until its slice lands.
 
 | Task | Command |
 | --- | --- |
-| Launch journey | `python3 -B e2e/managed/journey.py --backend fixture --scenario launch` |
+| Whole lane, locally | `act -j managed` (see `docs/TESTING.md`) |
+| Launch journey (Linux, as in the CI job) | `python3 -B e2e/managed/journey.py --backend fixture --scenario launch` |
+| Harness tests (Linux) | `python3 -B -m unittest discover -s e2e/managed -p '*_test.py'` |
 
 Later slices grow scenarios (`switch`, `idle`, `reload`) in this same driver;
 do not fork a second driver.

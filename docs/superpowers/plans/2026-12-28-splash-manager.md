@@ -1,6 +1,8 @@
 # Splash Manager — sequential vertical slices
 
-> Execute in order. A fresh implementer uses `splash/local/LeanQwen-35B-A3B-Q4_K_M` for every slice and fix. After each implementation, a separate reviewer checks spec and code quality before the next task. Run a whole-branch review after the last task. No parallel implementation.
+> Execute in order. The implementer is `github-copilot/claude-sonnet-5.6` and reviewers are `github-copilot/claude-opus-5.5`; no Codex or GPT models. A fresh implementer takes every slice and fix. After each implementation, a separate reviewer checks spec and code quality before the next task. Run a whole-branch review after the last task. No parallel implementation.
+>
+> The managed CI job (`managed` in `.github/workflows/ci.yml`) moved into Task 1. Later tasks add their scenarios to it. A slice is done only when that job passes under `act` and on GitHub.
 
 **Goal:** Plan with one Splash model and continue the same Pi conversation with another, retaining Splash statistics and sharing the backends across Pi windows.
 
@@ -25,7 +27,7 @@
 
 **User path:** Configure one Splash entry, run `splash-man pi`, see managed statistics on a prompt in a real Pi terminal; exit Pi, observe the service still up with `splash-man status`, reopen Pi, then explicitly stop it. Missing launcher prerequisites produce actionable errors. Plain Pi and headless behavior remain unchanged.
 
-**Files:** `companion/{go.mod,AGENTS.md,llama-swap.example.yaml}`, `companion/cmd/splash-man/main.go`, `companion/internal/manager/` with colocated Go tests; `src/manager-client.ts`, `src/index.ts`, `test/manager-client.test.ts`, existing extension/summary tests; `e2e/managed/{AGENTS.md,journey.py,splash_fixture.py}` reusing the existing PTY skill as appropriate. Update README, applicable architecture/testing docs, and changelog for the slice. Do not modify the npm allowlist or CI in this task.
+**Files:** `companion/{go.mod,AGENTS.md,llama-swap.example.yaml}`, `companion/cmd/splash-man/main.go`, `companion/internal/manager/` with colocated Go tests; `src/manager-client.ts`, `src/index.ts`, `test/manager-client.test.ts`, existing extension/summary tests; `e2e/managed/{AGENTS.md,journey.py,splash_fixture.py}` reusing the existing PTY skill as appropriate. Update README, applicable architecture/testing docs, and changelog for the slice. Do not modify the npm allowlist in this task; the only CI change is the `managed` job (see the header).
 
 - [ ] Before production code, add/run focused isolated probes as part of the one-model journey. Check exact pins: real v286 authenticated catalog `meta.llamaswap`, intentional `/upstream/<id>/ready` and passive model observations, exact Splash readiness/model data and transparent SSE, supervised termination; real Pi registration before provider selection, argument precedence and resume, request metadata hooks including summaries and no headless output. Record command/output. If exact tools or an essential contract are missing, report BLOCKED with the observed prerequisite; don't implement an unvalidated alternative. Probe only fixtures, not the current user's Splash service.
 - [ ] Write failing tests and the PTY happy-path assertions first. Exercise config defaults and mismatch, descriptor/foreign port handling, concurrent reuse, no readiness claim for a wrong Splash ID/owner, held stream counting to close, wait-only bounded stop, summary/direct regressions, managed auth/abort/size checks, and headless silence.

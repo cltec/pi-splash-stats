@@ -15,7 +15,7 @@ The packed path proves the release-shape allowlist and manifest; it does **not**
 
 Run with `npm run test:e2e`. By default the runner packs the current tree; do not pre-pack or commit a tarball. `PACKAGE_ARCHIVE=/absolute/file.tgz` deliberately reuses an exact checked release archive instead of repacking.
 
-The managed journey lane (`e2e/managed/journey.py`, rules in [`e2e/managed/AGENTS.md`](managed/AGENTS.md)) is a separate, explicitly invoked proof of the `splash-man` managed path with pinned Pi and llama-swap. It is not run by `npm run test:e2e`, `npm test`, or `npm run check`; keep the two lanes independent.
+The managed journey lane (`e2e/managed/journey.py`, rules in [`e2e/managed/AGENTS.md`](managed/AGENTS.md)) is a separate, explicitly invoked proof of the `splash-man` managed path with pinned Pi and llama-swap. It is not run by `npm run test:e2e`, `npm test`, or `npm run check`; keep the two lanes independent. It is Linux only and runs in the CI job `managed`, locally through `act -j managed`. A process counts as gone only once the harness has reaped it; a process listing is diagnostic, never proof.
 
 ## Environment
 

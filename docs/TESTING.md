@@ -7,7 +7,7 @@ The project uses layered checks: fast offline tests for the adapter and tooling 
 | Requirement | Detail |
 | --- | --- |
 | Node.js | 22.18 or newer. CI runs Node 22 and 24 on Linux with the same commands; local verification here uses Node 22. |
-| Platform | Linux. Other operating systems are not currently verified. |
+| Platform | Linux. Other operating systems are not currently verified. The managed journey lane runs on Linux only (CI or `act`). |
 | Pi | 1.6.0 baseline for e2e, pinned in `scripts/quality.json`. |
 | Dependencies | None. Do not run `npm install`. E2E also needs a Pi binary and a system `tar` (the packed listing uses portable `tar -tf`, GNU- and BSD-compatible). |
 | Network | `npm test` and `npm run check` are offline. E2E execution is offline. CI's initial pinned Pi install requires network. |
@@ -23,7 +23,7 @@ Node strips TypeScript types for the tests; it does not typecheck. There is no l
 | Package contents | `npm run check:package` | No | No |
 | Full local check | `npm run check` | No | No |
 | End-to-end | `npm run test:e2e` | Yes | No |
-| Managed journey (fixture) | `python3 -B e2e/managed/journey.py --backend fixture --scenario launch` | Yes | No |
+| Managed lane (fixture) | `act -j managed` | Yes | Image, tool installs, artifact upload |
 | End-to-end in Docker | `./e2e/docker.sh` | Yes | Build only, when uncached |
 | One test file | `node --test test/extension.test.ts` | No | No |
 
@@ -73,16 +73,45 @@ fixtures are synthetic loopback children and test-binary self re-exec.
 ## Managed journey lane
 
 `e2e/managed/journey.py --backend fixture --scenario launch` is the real-user-path proof for the
-managed lane: pinned Pi (baseline from `scripts/quality.json`, selected through an explicit absolute
+**Managed Splash** lane: pinned Pi (baseline from `scripts/quality.json`, selected through an explicit absolute
 `PI_BIN` when set), the packed extension loaded through temporary settings, a freshly built Go
 `splash-man`, actual llama-swap v286, and a synthetic Splash HTTP child at the server boundary.
 Fixture mode replaces ONLY the Splash server child; it is bounded local-fixture evidence, not GPU or
 real-Splash qualification. Pins are verified before anything runs; a missing or incompatible
-prerequisite is BLOCKED (exit 2), never PASS. The lane keeps its own isolation rules in
+prerequisite is FAIL, never PASS or a skip. The lane keeps its own isolation rules in
 [`e2e/managed/AGENTS.md`](../e2e/managed/AGENTS.md): dedicated temporary HOME/agent/workdir outside
-the repo, explicit environment allowlist, loopback-only traffic, owned-process tracking with
-proof-based teardown, and sanitized schema-1 evidence that is never committed. It is run explicitly,
-not by `npm test`, `npm run check`, or `npm run test:e2e`.
+the repo, explicit environment allowlist, loopback-only traffic, and sanitized schema-1 evidence that
+is never committed. It is not run by `npm test`, `npm run check`, or `npm run test:e2e`.
+
+A process counts as gone only once the harness has reaped it; a process listing is diagnostic, never
+proof. The harness is a Linux child subreaper, so detached descendants (the Splash Manager, llama-swap,
+Splash fixture children, Pi) reparent to it, and cleanup passes only when `waitpid(-1)` answers ECHILD.
+On other systems the journey fails and tells you to use `act`.
+
+### Running the lane
+
+The CI job `managed` in `.github/workflows/ci.yml` runs the Go race tests, the harness tests, the
+pinned transport tests, and the journey against a freshly built `splash-man`, the packed extension,
+the pinned Pi, and llama-swap v286 (SHA-256 checked). Run the same job locally with
+[`act`](https://github.com/nektos/act) from the checkout; `.actrc` pins the runner image by digest and
+selects `linux/amd64`:
+
+```bash
+act -j managed --artifact-server-path "$(mktemp -d)"
+```
+
+With Rancher Desktop, set the Docker socket first:
+
+```bash
+DOCKER_HOST=unix://$HOME/.rd/docker.sock act -j managed --artifact-server-path "$(mktemp -d)"
+```
+
+On Apple Silicon the amd64 image is emulated: slow, but the same architecture as GitHub. The pinned
+image is Ubuntu 24.04 like `ubuntu-latest`; QEMU emulation does not recognize a terminal under newer
+images, so Pi would start in print mode.
+
+To run the existing `check` job locally, name the workflow, because `release.yml` also has a job
+called `check`: `act -W .github/workflows/ci.yml -j check`.
 
 The launch journey checks cold and concurrent public starts, managed compaction, and a clean
 stop without signaling a PID read from the descriptor. For the socket-level credential checks
@@ -230,6 +259,8 @@ If a fork adds resources or network access, add tests for cancellation, cleanup,
 ## CI
 
 CI runs on Linux with Node 22 and 24. It installs the Pi version from `scripts/quality.json` into a temporary prefix outside the checkout, then runs the same local commands: `npm run check` and `npm run test:e2e`. The pinned install needs network; the test execution itself is offline. The pinned prefix keeps CI independent of a globally installed Pi and keeps the checkout clean.
+
+A separate `managed` job runs the [managed journey lane](#running-the-lane) on Linux.
 
 No other operating system is claimed. Adding one requires running the checks there and updating the documentation and matrix together.
 

@@ -140,7 +140,7 @@ nothing to remove.
 | Package check | `npm run check:package` | Asserts the `npm pack` contents. |
 | Full local check | `npm run check` | `npm test && npm run check:package`. |
 | End-to-end | `npm run test:e2e` | Real Pi: checkout RPC, headless JSON, packed archive. |
-| Managed journey (fixture) | `python3 -B e2e/managed/journey.py --backend fixture --scenario launch` | Needs the pinned Pi and llama-swap; see [`e2e/managed/AGENTS.md`](e2e/managed/AGENTS.md). Not part of `npm test`. |
+| Managed journey (fixture) | `act -j managed` | Linux only: CI job `managed`, or [`act`](docs/TESTING.md#running-the-lane) locally. Not part of `npm test`. |
 | End-to-end in Docker | `./e2e/docker.sh` | Same checks; no host Pi or Node.js needed. |
 | One test file | `node --test test/extension.test.ts` | Replace with the file you are changing. |
 
