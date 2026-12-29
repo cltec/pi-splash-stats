@@ -838,3 +838,246 @@ func TestAuthenticatedStopExitsOwnedServeProcess(t *testing.T) {
 		t.Fatal("owned daemon process survived an authenticated stop")
 	}
 }
+
+// TestConcurrentStartSingleManager proves two simultaneous public starts on
+// one runtime directory yield exactly one live manager: the loser fails closed
+// with ErrLiveManager and the winner's descriptor is never overwritten.
+func TestConcurrentStartSingleManager(t *testing.T) {
+	dir := t.TempDir()
+	s1 := NewService(testCfgModels())
+	s1.Dir = dir
+	s1.StartTimeout = 2 * time.Second
+	s2 := NewService(testCfgModels())
+	s2.Dir = dir
+	s2.StartTimeout = 2 * time.Second
+	attachFakeBackend(t, s1)
+	attachFakeBackend(t, s2)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s1.Shutdown(ctx)
+		_ = s2.Shutdown(ctx)
+	})
+
+	type startResult struct {
+		svc *Service
+		err error
+	}
+	results := make(chan startResult, 2)
+	go func() { results <- startResult{s1, s1.Start(context.Background())} }()
+	go func() { results <- startResult{s2, s2.Start(context.Background())} }()
+
+	wins, liveErrs := 0, 0
+	var winner *Service
+	for range 2 {
+		r := <-results
+		switch {
+		case r.err == nil:
+			wins++
+			winner = r.svc
+		case errors.Is(r.err, ErrLiveManager):
+			liveErrs++
+		default:
+			t.Fatalf("unexpected concurrent-start error: %v", r.err)
+		}
+	}
+	if wins != 1 || liveErrs != 1 {
+		t.Fatalf("concurrent starts: wins=%d liveErrs=%d (want exactly one of each)", wins, liveErrs)
+	}
+	// The survivor keeps its own descriptor; nothing was overwritten or orphaned.
+	d, err := LoadDescriptor(dir)
+	if err != nil {
+		t.Fatalf("descriptor after concurrent starts: %v", err)
+	}
+	if d.InstanceID != winner.InstanceID() {
+		t.Fatalf("descriptor instance = %q, want winner %q", d.InstanceID, winner.InstanceID())
+	}
+	if !helloMatches(context.Background(), d.Origin, d.InstanceID) {
+		t.Fatal("surviving manager does not answer hello with the descriptor identity")
+	}
+	if st := winner.fetchState(t); st.Phase != "ready" {
+		t.Fatalf("surviving phase = %q, want ready", st.Phase)
+	}
+}
+
+// TestStartDifferentConfigAgainstLiveManagerFailsClosed proves starting a
+// manager with a different config against a live manager fails without
+// touching the running instance (no descriptor overwrite, no silent reuse).
+func TestStartDifferentConfigAgainstLiveManagerFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	s1 := NewService(testCfgModels())
+	s1.Dir = dir
+	s1.StartTimeout = 2 * time.Second
+	attachFakeBackend(t, s1)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s1.Shutdown(ctx)
+	})
+	if err := s1.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := LoadDescriptor(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := &Config{HealthCheckTimeout: 15, Models: []ModelEntry{
+		{ID: "other", Cmd: "stub-other", CheckEndpoint: "/ready", SplashModelID: "real-other"},
+	}}
+	s2 := NewService(other)
+	s2.Dir = dir
+	s2.StartTimeout = 2 * time.Second
+	attachFakeBackend(t, s2)
+	err = s2.Start(context.Background())
+	if err == nil {
+		t.Fatal("a second manager with a different config started against a live manager")
+	}
+	if !errors.Is(err, ErrLiveManager) {
+		t.Fatalf("second start error = %v, want ErrLiveManager", err)
+	}
+	// The live manager is untouched: same descriptor, still answering.
+	after, err := LoadDescriptor(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.InstanceID != before.InstanceID {
+		t.Fatalf("descriptor overwritten: %q -> %q", before.InstanceID, after.InstanceID)
+	}
+	if !helloMatches(context.Background(), after.Origin, after.InstanceID) {
+		t.Fatal("live manager stopped answering after a rejected start")
+	}
+	if st := s1.fetchState(t); st.Phase != "ready" {
+		t.Fatalf("live phase = %q, want ready", st.Phase)
+	}
+}
+
+// setDraining flips the drain gate under the service lock: the test exercises
+// the gate itself without waiting for a real Shutdown to reach it.
+func setDraining(t *testing.T, s *Service, draining bool) {
+	t.Helper()
+	s.mu.Lock()
+	s.draining = draining
+	s.mu.Unlock()
+}
+
+// TestEnsureReadyAndChatRespectDrainGate proves warm-up is inside the drain
+// gate: while draining, both the internal ensure_ready route and chat refuse
+// with the retryable busy contract; once the gate reopens they work again.
+func TestEnsureReadyAndChatRespectDrainGate(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	attachFakeBackend(t, s)
+	s.chatOverride = func(_ context.Context, _ []byte, w io.Writer) error {
+		_, err := io.WriteString(w, "data: [DONE]\n\n")
+		return err
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := validChatFingerprint(t, s, "planner")
+	post := func(path string, body string) (int, string) {
+		req, _ := http.NewRequest("POST", s.Origin()+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+s.Token())
+		req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+		resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(data)
+	}
+	setDraining(t, s, true)
+	defer setDraining(t, s, false)
+	code, body := post("/manager/v1/ensure_ready", `{"modelId":"planner"}`)
+	if code != 503 || !strings.Contains(body, "manager_busy") {
+		t.Fatalf("ensure_ready while draining = %d %s", code, body)
+	}
+	code, body = post("/v1/chat/completions", `{"model":"planner","stream":true}`)
+	if code != 503 || !strings.Contains(body, "manager_busy") {
+		t.Fatalf("chat while draining = %d %s", code, body)
+	}
+	setDraining(t, s, false)
+	code, _ = post("/v1/chat/completions", `{"model":"planner","stream":true}`)
+	if code != 200 {
+		t.Fatalf("chat after gate reopened = %d", code)
+	}
+}
+
+// TestStopDeclinesWhenNativeEngineBusy proves stop consults a FRESH passive
+// native observation, not the count captured at warm-up time: work appearing
+// on the native engine after admission keeps the drain declined at its bound.
+func TestStopDeclinesWhenNativeEngineBusy(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	s.chatOverride = func(_ context.Context, _ []byte, w io.Writer) error {
+		_, err := io.WriteString(w, "data: [DONE]\n\n")
+		return err
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 300 * time.Millisecond
+	// Warm up once (native count observed idle at that moment), then native
+	// work appears afterwards.
+	fingerprint := validChatFingerprint(t, s, "planner")
+	req, _ := http.NewRequest("POST", s.Origin()+"/v1/chat/completions", strings.NewReader(`{"model":"planner","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	fb.mu.Lock()
+	fb.status["active_requests"] = float64(1)
+	fb.mu.Unlock()
+	t.Cleanup(func() {
+		fb.mu.Lock()
+		fb.status["active_requests"] = float64(0)
+		fb.mu.Unlock()
+	})
+	err = s.Shutdown(context.Background())
+	if err == nil {
+		t.Fatal("Shutdown succeeded while the native engine reported active work")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+}
+
+// TestStopDeclinesWhenNativeCountUnknown proves an unavailable native count
+// is never treated as idle-forcing-stop: the drain declines at its bound.
+func TestStopDeclinesWhenNativeCountUnknown(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	s.chatOverride = func(_ context.Context, _ []byte, w io.Writer) error {
+		_, err := io.WriteString(w, "data: [DONE]\n\n")
+		return err
+	}
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 300 * time.Millisecond
+	// The native engine stops reporting a work count: warm-up still verifies
+	// (the count is optional there), but stop must not assume idle.
+	fb.mu.Lock()
+	delete(fb.status, "active_requests")
+	fb.mu.Unlock()
+	fingerprint := validChatFingerprint(t, s, "planner")
+	req, _ := http.NewRequest("POST", s.Origin()+"/v1/chat/completions", strings.NewReader(`{"model":"planner","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	req.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	err = s.Shutdown(context.Background())
+	if err == nil {
+		t.Fatal("Shutdown succeeded with an unknown native work count")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+		t.Fatalf("shutdown error = %v, want a drain decline", err)
+	}
+}

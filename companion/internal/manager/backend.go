@@ -495,6 +495,53 @@ func (b *Backend) WarmModel(ctx context.Context, canonicalID string) error {
 	return nil
 }
 
+// PassiveActiveRequests observes the native engine's active_requests count for
+// canonicalID from its passive /status document — a fresh observation for the
+// drain decision that never loads anything and never uses tagged routes.
+// Returns (count, true) when observed; (-1, false) when the count is unknown
+// (missing key, unreachable status, or malformed document).
+func (b *Backend) PassiveActiveRequests(ctx context.Context, canonicalID string) (int, bool) {
+	if !canonicalIDPattern.MatchString(canonicalID) {
+		return -1, false
+	}
+	entries, err := b.Running(ctx)
+	if err != nil {
+		return -1, false
+	}
+	var proxy string
+	found := false
+	for _, e := range entries {
+		if e.Model == canonicalID {
+			found = true
+			proxy = e.Proxy
+			break
+		}
+	}
+	if !found || proxy == "" {
+		// The engine is not running this model: no native work to drain.
+		return 0, true
+	}
+	if err := ValidateOrigin(proxy); err != nil {
+		return -1, false
+	}
+	code, data, err := b.getAnon(ctx, strings.TrimRight(proxy, "/")+"/status")
+	if err != nil || code != 200 {
+		return -1, false
+	}
+	var status map[string]any
+	if err := json.Unmarshal(data, &status); err != nil {
+		return -1, false
+	}
+	v, ok := status["active_requests"]
+	if !ok {
+		return -1, false
+	}
+	if f, ok := v.(float64); ok && f >= 0 {
+		return int(f), true
+	}
+	return -1, false
+}
+
 // VerifyReadyModel confirms the exact ready identity of canonicalID against
 // the actual upstream: authenticated /running for the expanded proxy target,
 // then passive unauthenticated direct loopback GET /ready, /status, and

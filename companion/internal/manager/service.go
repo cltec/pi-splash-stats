@@ -179,11 +179,14 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 	defer unlock()
 
-	// A live manager with matching identity means reuse, never a second
-	// instance and never signaling its PID.
+	// A live manager whose listener answers hello with the DESCRIPTOR's own
+	// identity means reuse: fail closed with ErrLiveManager, never overwrite
+	// the live descriptor and never start a second instance. Comparing against
+	// this service's fresh random ID would never match and would orphan the
+	// first manager, so the recorded identity is the only valid comparison.
 	if live, err := LoadDescriptor(dir); err == nil && live.InstanceID != "" {
 		probeCtx, cancel := context.WithTimeout(ctx, boundedTimeout(s.StartTimeout, 2*time.Second))
-		match := helloMatches(probeCtx, live.Origin, s.instanceID)
+		match := helloMatches(probeCtx, live.Origin, live.InstanceID)
 		cancel()
 		if match {
 			return fmt.Errorf("%w (origin %s)", ErrLiveManager, live.Origin)
@@ -334,6 +337,44 @@ func acquireOwnershipLock(dir string) (func(), error) {
 	}
 }
 
+// reserveWork atomically checks the lifecycle gate and reserves a work slot
+// under one lock acquisition: admission can no longer interleave with a drain
+// flip, so Stop never sees zero while an admitted request is between its gate
+// check and its count. Returns (admitted, stopped); callers that got
+// admitted=true must release via admitRelease on every exit path.
+func (s *Service) reserveWork() (admitted bool, stopped bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running {
+		return false, true
+	}
+	if s.draining {
+		return false, false
+	}
+	s.gatewayInFlight++
+	s.revision++
+	return true, false
+}
+
+// admitRelease releases one reserved work slot (gateway count + revision).
+func (s *Service) admitRelease() {
+	s.mu.Lock()
+	s.gatewayInFlight--
+	s.revision++
+	s.mu.Unlock()
+}
+
+// writeAdmissionRefusal answers an admission refusal with the protocol's
+// retryable busy contract while draining, or stopped when the service is down.
+func (s *Service) writeAdmissionRefusal(w http.ResponseWriter, stopped bool) {
+	if stopped {
+		writeError(w, http.StatusServiceUnavailable, "manager_stopped", "the shared manager is stopped; run splash-man start or splash-man pi")
+		return
+	}
+	w.Header().Set("Retry-After", "1")
+	writeError(w, http.StatusServiceUnavailable, "manager_busy", "manager is draining admitted work; retry shortly")
+}
+
 // helloMatches probes a candidate manager origin WITHOUT credentials (hello
 // receives none) and compares the returned instance identity.
 func helloMatches(ctx context.Context, origin, wantInstance string) bool {
@@ -459,6 +500,14 @@ func (s *Service) handler() http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "ensure_ready is POST only")
 			return
 		}
+		// Warm-up is managed work: it sits behind the same drain gate as chat,
+		// so a declining drain cannot be overtaken by a background warm-up.
+		admitted, stopped := s.reserveWork()
+		if !admitted {
+			s.writeAdmissionRefusal(w, stopped)
+			return
+		}
+		defer s.admitRelease()
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		var doc struct {
 			ModelID string `json:"modelId"`
@@ -530,19 +579,17 @@ func (s *Service) serveChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "chat is POST only")
 		return
 	}
-	s.mu.Lock()
-	draining := s.draining
-	running := s.running
-	s.mu.Unlock()
-	if !running {
-		writeError(w, http.StatusServiceUnavailable, "manager_stopped", "the shared manager is stopped; run splash-man start or splash-man pi")
+	// Atomic check-and-count admission: the lifecycle gate and the work-count
+	// reservation happen under ONE lock acquisition, so Stop can never observe
+	// zero and tear down the backend while an admitted request is mid-flight
+	// (including its body read and warm-up). Every exit path after reservation
+	// releases the slot via the function-level defer below.
+	admitted, stopped := s.reserveWork()
+	if !admitted {
+		s.writeAdmissionRefusal(w, stopped)
 		return
 	}
-	if draining {
-		w.Header().Set("Retry-After", "1")
-		writeError(w, http.StatusServiceUnavailable, "manager_busy", "manager is draining admitted work; retry shortly")
-		return
-	}
+	defer s.admitRelease()
 	payload, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "cannot read request body")
@@ -581,16 +628,6 @@ func (s *Service) serveChat(w http.ResponseWriter, r *http.Request) {
 	s.lastFingerprint = expectedFingerprint
 	s.revision++
 	s.mu.Unlock()
-	s.mu.Lock()
-	s.gatewayInFlight++
-	s.revision++
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.gatewayInFlight--
-		s.revision++
-		s.mu.Unlock()
-	}()
 	forward := s.chatOverride
 	if forward == nil {
 		forward = func(ctx context.Context, payload []byte, w io.Writer) error {
@@ -731,16 +768,22 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	backend := s.backend
 	s.mu.Unlock()
 
-	// Wait-only bounded drain: gateway work must reach zero (and a known
-	// idle Splash stays idle). Unknown engine counts are not treated as idle
-	// on their own; gateway zero plus no held streams satisfies Task 1 stop.
+	// Wait-only bounded drain: gateway work must reach zero AND a FRESH passive
+	// native observation must show the engine idle. Unknown or stale native
+	// counts are never treated as idle: the drain declines at its bound.
 	deadline := time.Now().Add(s.DrainTimeout)
 	for {
 		s.mu.Lock()
 		inFlight := s.gatewayInFlight
-		active := s.splashActive
+		readyID := s.readyModelID
 		s.mu.Unlock()
-		if inFlight == 0 && (active == nil || *active == 0) {
+		nativeIdle := true
+		if readyID != "" && backend != nil {
+			if count, known := backend.PassiveActiveRequests(ctx, readyID); !known || count > 0 {
+				nativeIdle = false
+			}
+		}
+		if inFlight == 0 && nativeIdle {
 			break
 		}
 		if time.Now().After(deadline) {

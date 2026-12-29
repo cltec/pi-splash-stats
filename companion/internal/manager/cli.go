@@ -40,10 +40,27 @@ func Run(args []string) int {
 	}
 }
 
+// requireMatchingConfig refuses an invocation whose requested config differs
+// from the config an already-running manager recorded: the reuse path must
+// enforce the ownership contract instead of silently ignoring an explicit
+// PI_SPLASH_SWAP_CONFIG override.
+func requireMatchingConfig() error {
+	runningPath := ""
+	if data, err := os.ReadFile(filepath.Join(managerDir(), ActiveConfigFileName)); err == nil {
+		runningPath = strings.TrimSpace(string(data))
+	}
+	_, err := ResolveConfigPath(runningPath)
+	return err
+}
+
 // cliStart starts (or reuses) the shared manager as a detached daemon and
 // reports its phase. It never loads a model.
 func cliStart() int {
 	if existing := liveManager(); existing != nil {
+		if err := requireMatchingConfig(); err != nil {
+			fmt.Fprintf(os.Stderr, "splash-man: %v\n", err)
+			return 1
+		}
 		fmt.Printf("reusing manager at %s (instance %s)\n", existing.Origin, shortID(existing.InstanceID))
 		return 0
 	}
@@ -134,6 +151,10 @@ func cliPi(userArgs []string) int {
 		if code := cliStart(); code != 0 {
 			return code
 		}
+	} else if err := requireMatchingConfig(); err != nil {
+		// A mismatching config must not silently reuse the live manager.
+		fmt.Fprintf(os.Stderr, "splash-man: %v\n", err)
+		return 1
 	}
 	d := liveManager()
 	if d == nil {
