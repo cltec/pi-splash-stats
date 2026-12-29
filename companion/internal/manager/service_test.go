@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,48 +104,44 @@ func TestServiceHelloIsCredentialFree(t *testing.T) {
 
 type recordingWriter struct {
 	http.ResponseWriter
-	stopped        *atomic.Bool
-	stoppedAtWrite *atomic.Bool
-	wrote          *atomic.Bool
-	seen           *atomic.Bool
-	mu             sync.Mutex
-	events         []string
+	mu     sync.Mutex
+	events []string
 }
 
-func (w *recordingWriter) sample(event string) {
-	if w.seen.CompareAndSwap(false, true) {
-		w.stoppedAtWrite.Store(w.stopped.Load())
-	}
-	w.wrote.Store(true)
+func (w *recordingWriter) log(event string) {
 	w.mu.Lock()
 	w.events = append(w.events, event)
 	w.mu.Unlock()
 }
 
 func (w *recordingWriter) WriteHeader(code int) {
-	w.sample("header")
+	w.log("header")
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *recordingWriter) Write(p []byte) (int, error) {
-	w.sample("write")
+	w.log("write")
 	return w.ResponseWriter.Write(p)
 }
 
 func (w *recordingWriter) Flush() {
-	w.sample("flush")
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+	w.log("flushed")
 }
 
-func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
+func TestStopHandlerNotifiesOnlyAfterResponseFlushCompletes(t *testing.T) {
 	s := newTestService(t, testCfgModels())
-	var stopped, wrote, seen, stoppedAtWrite atomic.Bool
+	rw := &recordingWriter{}
 	notified := make(chan struct{})
 	var once sync.Once
-	s.SetOnStopped(func() { stopped.Store(true); once.Do(func() { close(notified) }) })
-	rw := &recordingWriter{ResponseWriter: nil, stopped: &stopped, stoppedAtWrite: &stoppedAtWrite, wrote: &wrote, seen: &seen}
+	s.SetOnStopped(func() {
+		once.Do(func() {
+			rw.log("notified")
+			close(notified)
+		})
+	})
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rw.ResponseWriter = w
 		s.handler().ServeHTTP(rw, r)
@@ -169,22 +166,11 @@ func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("onStopped not fired after stop response")
 	}
-	if !wrote.Load() || seen.Load() && stoppedAtWrite.Load() {
-		t.Fatalf("response not written before notification (wrote=%v stoppedAtWrite=%v)", wrote.Load(), stoppedAtWrite.Load())
-	}
 	rw.mu.Lock()
-	events := append([]string(nil), rw.events...)
-	rw.mu.Unlock()
-	idx := func(e string) int {
-		for i, v := range events {
-			if v == e {
-				return i
-			}
-		}
-		return -1
-	}
-	if idx("write") < 0 || idx("flush") < 0 || idx("flush") < idx("write") || events[len(events)-1] != "flush" {
-		t.Fatalf("response order events=%v, want write before flush as last event", events)
+	defer rw.mu.Unlock()
+	want := []string{"header", "write", "flushed", "notified"}
+	if !slices.Equal(rw.events, want) {
+		t.Fatalf("stop events = %v, want %v", rw.events, want)
 	}
 }
 
