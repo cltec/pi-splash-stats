@@ -1,6 +1,6 @@
 # Splash Manager — sequential vertical slices
 
-> Execute in order. A fresh implementer uses `splash/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` for every slice and fix. After each implementation, a separate reviewer checks spec and code quality before the next task. Run a whole-branch review after the last task. No parallel implementation.
+> Execute in order. A fresh implementer uses `splash/local/LeanQwen-35B-A3B-Q4_K_M` for every slice and fix. After each implementation, a separate reviewer checks spec and code quality before the next task. Run a whole-branch review after the last task. No parallel implementation.
 
 **Goal:** Plan with one Splash model and continue the same Pi conversation with another, retaining Splash statistics and sharing the backends across Pi windows.
 
