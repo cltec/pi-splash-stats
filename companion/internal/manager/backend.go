@@ -542,37 +542,68 @@ func truncate(s string, n int) string {
 	return s[:n] + "..."
 }
 
-// Running returns llama-swap's authenticated running-state list.
+// Running returns llama-swap's authenticated running-state list. Keys are
+// matched exactly (canonical lowercase); any case variant of a canonical
+// key is rejected so it cannot alias/overwrite the authoritative field.
 func (b *Backend) Running(ctx context.Context) ([]RunningEntry, error) {
 	_, data, err := b.get(ctx, "/running")
 	if err != nil {
 		return nil, fmt.Errorf("cannot read /running from %s: %w", b.origin, err)
 	}
-	var doc struct {
-		Running []struct {
-			Model string `json:"model"`
-			State string `json:"state"`
-			Proxy string `json:"proxy"`
-			Cmd   string `json:"cmd"`
-		} `json:"running"`
-	}
 	generic, err := decodeStrictJSON(data, false)
 	if err != nil {
 		return nil, fmt.Errorf("malformed /running response: %w", err)
 	}
-	reencoded, err := json.Marshal(generic)
-	if err != nil {
-		return nil, fmt.Errorf("malformed /running response: %w", err)
+	root, ok := generic.(map[string]any)
+	if !ok {
+		return nil, errors.New("malformed /running response: not an object")
 	}
-	if err := json.Unmarshal(reencoded, &doc); err != nil {
-		return nil, fmt.Errorf("malformed /running response: %w", err)
+	for k := range root {
+		if strings.EqualFold(k, "running") && k != "running" {
+			return nil, fmt.Errorf("malformed /running response: non-canonical key %q", k)
+		}
 	}
-	if doc.Running == nil {
+	raw, ok := root["running"]
+	if !ok {
 		return nil, errors.New("malformed /running response: missing running array")
 	}
-	out := make([]RunningEntry, 0, len(doc.Running))
-	for _, r := range doc.Running {
-		out = append(out, RunningEntry{Model: r.Model, State: r.State, Proxy: r.Proxy, Cmd: r.Cmd})
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, errors.New("malformed /running response: running is not an array")
+	}
+	out := make([]RunningEntry, 0, len(arr))
+	for i, item := range arr {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("malformed /running response: entry %d is not an object", i)
+		}
+		var e RunningEntry
+		for k, v := range entry {
+			field, canonical := "", false
+			switch strings.ToLower(k) {
+			case "model": field, canonical = "model", k == "model"
+			case "state": field, canonical = "state", k == "state"
+			case "proxy": field, canonical = "proxy", k == "proxy"
+			case "cmd": field, canonical = "cmd", k == "cmd"
+			}
+			if field == "" {
+				continue // unknown extra fields are ignored
+			}
+			if !canonical {
+				return nil, fmt.Errorf("malformed /running response: entry %d non-canonical key %q", i, k)
+			}
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("malformed /running response: entry %d field %q is not a string", i, field)
+			}
+			switch field {
+			case "model": e.Model = s
+			case "state": e.State = s
+			case "proxy": e.Proxy = s
+			case "cmd": e.Cmd = s
+			}
+		}
+		out = append(out, e)
 	}
 	return out, nil
 }

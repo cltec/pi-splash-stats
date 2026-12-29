@@ -102,18 +102,17 @@ func TestServiceHelloIsCredentialFree(t *testing.T) {
 
 type recordingWriter struct {
 	http.ResponseWriter
-	stopped        *bool // live flag set by onStopped
-	stoppedAtWrite *bool // value of *stopped sampled at first write/flush
-	wrote          *bool
-	seen           *bool
+	stopped        *atomic.Bool
+	stoppedAtWrite *atomic.Bool
+	wrote          *atomic.Bool
+	seen           *atomic.Bool
 }
 
 func (w *recordingWriter) sample() {
-	if !*w.seen {
-		*w.seen = true
-		*w.stoppedAtWrite = *w.stopped
+	if w.seen.CompareAndSwap(false, true) {
+		w.stoppedAtWrite.Store(w.stopped.Load())
 	}
-	*w.wrote = true
+	w.wrote.Store(true)
 }
 
 func (w *recordingWriter) WriteHeader(code int) {
@@ -135,8 +134,8 @@ func (w *recordingWriter) Flush() {
 
 func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
 	s := newTestService(t, testCfgModels())
-	stopped, wrote, seen, stoppedAtWrite := false, false, false, false
-	s.SetOnStopped(func() { stopped = true })
+	var stopped, wrote, seen, stoppedAtWrite atomic.Bool
+	s.SetOnStopped(func() { stopped.Store(true) })
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.handler().ServeHTTP(&recordingWriter{ResponseWriter: w, stopped: &stopped, stoppedAtWrite: &stoppedAtWrite, wrote: &wrote, seen: &seen}, r)
 	})
@@ -152,15 +151,37 @@ func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("stop status = %d, want 200", resp.StatusCode)
 	}
-	if !wrote {
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("read stop body: %v", err)
+	}
+	if !wrote.Load() {
 		t.Fatal("stop handler never wrote a response")
 	}
-	if seen && stoppedAtWrite {
+	if seen.Load() && stoppedAtWrite.Load() {
 		t.Fatal("onStopped fired before the stop response was written/flushed")
 	}
-	if !stopped {
+	if !stopped.Load() {
 		t.Fatal("onStopped not fired after stop response")
 	}
+}
+
+func TestStopResponseFullyFramedBeforeStoppedSignal(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	var stopped atomic.Bool
+	s.SetOnStopped(func() { stopped.Store(true) })
+	srv := httptest.NewServer(s.handler())
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/manager/v1/stop", nil)
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	resp, err := srv.Client().Do(req)
+	if err != nil { t.Fatal(err) }
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil { t.Fatalf("stop body read: %v", err) }
+	if resp.ContentLength < 0 || int(resp.ContentLength) != len(body) { t.Fatalf("Content-Length %d != body %d", resp.ContentLength, len(body)) }
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil || doc["phase"] != "stopped" { t.Fatalf("stop ack body=%s err=%v", body, err) }
+	if !stopped.Load() { t.Fatal("onStopped not fired after full ack read") }
 }
 
 func TestServiceStateRequiresAuthAndIsMonotonic(t *testing.T) {

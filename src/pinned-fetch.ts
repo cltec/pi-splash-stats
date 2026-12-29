@@ -69,14 +69,17 @@ export async function pinnedHelloThen(
   if (!parsed || signal.aborted) return fail;
 
   let dials = 0;
-  const agent = new Agent({
-    keepAlive: true, maxSockets: 1,
-    createConnection: (_options, cb) => {
+  // Node calls the instance method, NOT a constructor option: subclass and
+  // override createConnection so the one-dial bound is actually enforced.
+  class PinnedAgent extends Agent {
+    override createConnection(_options: unknown, cb?: (err: Error | null, socket?: unknown) => void): unknown {
       dials += 1;
-      if (dials > 1) { cb(new Error("pinned transport: redial refused")); return; }
-      createConnection({ host: parsed!.host, port: parsed!.port, family: parsed!.host.includes(":") ? 6 : 4 }, cb);
-    },
-  });
+      if (dials > 1) { cb?.(new Error("pinned transport: redial refused")); return undefined; }
+      // Return the socket synchronously; Agent handles it. No callback to net.
+      return createConnection({ host: parsed!.host, port: parsed!.port, family: parsed!.host.includes(":") ? 6 : 4 } as never);
+    }
+  }
+  const agent = new PinnedAgent({ keepAlive: true, maxSockets: 1 });
   let disposed = false;
   const dispose = () => { if (!disposed) { disposed = true; agent.destroy(); } };
   const deadlineCtrl = new AbortController();

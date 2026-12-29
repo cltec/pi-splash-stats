@@ -52,6 +52,7 @@ owned_masters = []        # PTY masters we opened
 RUN_ORIGIN = None         # origin of the manager this run owns
 RUN_ROOT = None           # temporary run root (outside the repo)
 CLEANUP = {}             # proven-tie cleanup evidence for the result document
+COLD_NAMESPACES = []     # registered BEFORE any cold launch; cleaned on every exit path
 
 
 class BudgetExceeded(Exception):
@@ -95,6 +96,9 @@ def teardown(splash_man, env, work):
     listener-gone proof. Never signals anything it does not own; no external
     process scan; no unbounded waits."""
     steps = {}
+    for _ce in list(COLD_NAMESPACES):  # cold namespaces on every error path, incl. exceptions before per-pair finally
+        try: cleanup_cold_namespace(_ce, splash_man)
+        except Exception: pass
     # Teardown never raises on budget: bounds here are raw and generous,
     # because owned-process hygiene outranks the journey time budget.
     try:
@@ -432,6 +436,102 @@ def _cold_write_config(path, model_id, record, port):
     path.write_text(
         'apiKeys:\n  - "${env.SPLASH_MAN_UPSTREAM_KEY}"\ncaptureBuffer: 0\nhealthCheckTimeout: 15\nstartPort: %d\nmodels:\n  planner:\n    cmd: python3 %s ${PORT} --model-id %s --record %s --pace-ms 120\n    checkEndpoint: /ready\n    metadata:\n      splash_model_id: %s\n' % (port, FIXTURE, model_id, record, model_id))
 
+def _cold_descendants(root_pid):
+    try:
+        r = subprocess.run(['ps', '-eo', 'pid=,ppid=,command='], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return []
+    children = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            try: children.setdefault(int(parts[1]), []).append(int(parts[0]))
+            except ValueError: pass
+    out, stack = [], [root_pid]
+    seen = set()
+    while stack:
+        pid = stack.pop()
+        if pid in seen: continue
+        seen.add(pid)
+        for c in children.get(pid, []):
+            out.append(c); stack.append(c)
+    return out
+
+def _captured_cold_pids(entry):
+    pids = []
+    for rec in entry.get('wrapper_records', []):
+        try:
+            d = json.loads(Path(rec).read_text())
+            if d.get('child_ppid') == d.get('wrapper_pid') and isinstance(d.get('child_pid'), int):
+                pids.append(d['child_pid'])
+        except Exception:
+            pass
+    return pids
+
+def cleanup_cold_namespace(entry, splash_man, signal_fn=None, descendants_fn=None, verify_fn=None):
+    """Authenticated stop in the namespace's exact scratch env/work; forced
+    recovery ONLY via independently captured wrapper child_pids + descendants
+    whose command is `splash_man __serve`. Never signals a descriptor PID.
+    Returns True only when absence is verified."""
+    signal_fn = signal_fn or (lambda pid, sig: os.kill(pid, sig))
+    descendants_fn = descendants_fn or _cold_descendants
+    key = 'cold:%s' % entry['name']
+    CLEANUP.setdefault(key, {'natural_stop': None, 'forced': [], 'verified_gone': False})
+    if entry.get('_cleaned'): return CLEANUP[key]['verified_gone']
+    entry['_cleaned'] = True
+    # Capture origin/instance BEFORE any stop attempt (descriptor may vanish).
+    try:
+        before = json.loads(Path(entry['desc']).read_text())
+        entry['origin'] = before.get('origin'); entry['instance'] = before.get('instance')
+    except Exception: pass
+    env, work = entry['env'], entry['work']
+    natural = False
+    try:
+        r = subprocess.run([splash_man, 'stop'], env=env, cwd=work, capture_output=True, text=True, timeout=15)
+        natural = (r.returncode == 0)
+    except Exception:
+        natural = False
+    CLEANUP[key]['natural_stop'] = natural
+    gone = verify_fn(entry) if verify_fn else _cold_gone(entry, splash_man, env, work, entry.get('origin'))
+    if gone:
+        CLEANUP[key]['verified_gone'] = True; return True
+    # Forced recovery: only identities captured from wrapper records.
+    candidates = []
+    for root in _captured_cold_pids(entry):
+        candidates += descendants_fn(root)
+    for pid in candidates:
+        try:
+            cmd = Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\x00', b' ').decode(errors='ignore') if os.path.exists('/proc/%d/cmdline' % pid) else None
+            if cmd is None:
+                r = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=5)
+                cmd = r.stdout.strip()
+            toks = cmd.split()
+            if '__serve' in toks and any(os.path.realpath(tok) == os.path.realpath(splash_man) for tok in toks):
+                CLEANUP[key]['forced'].append(pid)
+        except Exception: pass
+    for pid in CLEANUP[key]['forced']:
+        try: signal_fn(pid, signal.SIGTERM)
+        except Exception: pass
+    time.sleep(0.5)
+    for pid in CLEANUP[key]['forced']:
+        try:
+            if os.path.exists('/proc/%d' % pid) or os.kill(pid, 0) is None: signal_fn(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        except Exception: pass
+    gone = verify_fn(entry) if verify_fn else _cold_gone(entry, splash_man, env, work, entry.get('origin'))
+    CLEANUP[key]['verified_gone'] = bool(gone)
+    return bool(gone)
+
+def _cold_gone(entry, splash_man, env, work, origin):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            r = subprocess.run([splash_man, 'status'], env=env, cwd=work, capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and json.loads(r.stdout).get('phase') == 'stopped': return True
+        except Exception: pass
+        time.sleep(0.1)
+    return not Path(entry['desc']).exists()
+
 def _cold_stop_natural(splash_man, env, work, descriptor, origin):
     try:
         rc, _, _ = run([splash_man, 'stop'], env, str(work), timeout=cap(10))
@@ -469,6 +569,8 @@ def cold_contention(splash_man, package_dir):
         (agent / 'settings.json').write_text(json.dumps({
             'packages': [str(package_dir)],
             'compaction': {'enabled': True, 'keepRecentTokens': 10, 'reserveTokens': 10}}))
+        entry = {'name': base.name, 'env': e, 'work': str(work), 'desc': str(home / '.pi' / 'agent' / 'splash' / 'descriptor.json'), 'wrapper_records': [], 'origin': None}
+        COLD_NAMESPACES.append(entry)  # registered before any launch in this namespace
         return base, e, work, home / '.pi' / 'agent' / 'splash' / 'descriptor.json'
     def launch_pair(base, envs):
         wrapper = write_wrapper(base)
@@ -477,8 +579,10 @@ def cold_contention(splash_man, package_dir):
         for i, e in enumerate(envs):
             ee = dict(e)
             ee['WRAPPER_BARRIER'] = str(barrier)
-            m, p = spawn_public_pi(wrapper, splash_man, ee, str(base / 'work'),
-                                   'cold-%s-%d.json' % (base.name, i))
+            rec = RUN_ROOT / ('cold-%s-%d.json' % (base.name, i))
+            m, p = spawn_public_pi(wrapper, splash_man, ee, str(base / 'work'), rec.name)
+            for e_ in COLD_NAMESPACES:
+                if e_['name'] == base.name: e_['wrapper_records'].append(str(rec))
             masters.append(m)
             procs.append(p)
         barrier.write_text('go')
@@ -493,71 +597,87 @@ def cold_contention(splash_man, package_dir):
                 owned_masters.remove(m)
             except ValueError:
                 pass
-    # Same-config cold pair: one instance, both exit 0.
-    base, env, work, desc = scratch('cold-same', 'splash-fixture-planner')
-    masters, procs = launch_pair(base, [env, env])
-    pty_read(masters[0], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
-    inst = None
-    if desc.exists():
-        try:
-            inst = json.loads(desc.read_text()).get('instanceId')
-        except Exception:
-            inst = None
-    pty_read(masters[1], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
-    rc1 = exit_pi(procs[0], masters[0], cap(10), bytearray())
-    rc2 = exit_pi(procs[1], masters[1], cap(10), bytearray())
-    close_masters(masters)
-    inst_after = json.loads(desc.read_text()).get('instanceId') if desc.exists() else None
-    origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
-    check('cold_same_config_single_instance', bool(inst) and inst == inst_after and rc1 == 0 and rc2 == 0,
-          {'inst': inst, 'inst_after': inst_after, 'rc1': rc1, 'rc2': rc2})
-    rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
-    check('cold_same_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
-    # Differing-config cold pair: exactly one winner, one natural mismatch.
-    base, env, work, desc = scratch('cold-diff', 'splash-fixture-planner')
-    env_alt = dict(env)
-    alt_cfg = base / 'alt.yaml'
-    _cold_write_config(alt_cfg, 'splash-fixture-other', str(base / 'alt-requests.jsonl'),
-                       20000 + (os.getpid() % 20000) + 1)
-    env_alt['PI_SPLASH_SWAP_CONFIG'] = str(alt_cfg)
-    masters, procs = launch_pair(base, [env, env_alt])
-    # Loser exits naturally; winner stays in Pi until we /quit it. Read the
-    # alt contender first: it must self-exit with code 1 + diagnostic, or the
-    # normal contender if it loses (order-independent).
-    # Drain both contenders interleaved: sequential draining loses the
-    # loser's stderr (PTY buffer is discarded when its slave closes).
-    # Keep outs[0]=contender 1, outs[1]=contender 0 as below.
-    outs, exited_before = drain_contenders_parallel([procs[1], procs[0]], [masters[1], masters[0]], min(time.monotonic() + cap(15), DEADLINE))
-    # Any still-running contender is the winner: boot-drain then /quit it.
-    winner_rc = None
-    for idx in (0, 1):
-        if procs[idx].poll() is None:
-            pty_read(masters[idx], min(time.monotonic() + cap(10), DEADLINE), quiet_ms=1500)
-            winner_rc = exit_pi(procs[idx], masters[idx], cap(10), bytearray())
-    close_masters(masters)
-    rcs = [procs[0].returncode, procs[1].returncode]
-    # outs[0] is contender 1 (alt), outs[1] contender 0; winner output drained separately.
-    # outs[0]=contender 1, outs[1]=contender 0. Sanitized classification
-    # only (codes, booleans, byte counts, exit timing): never raw output.
-    per_contender = []
-    for i in (0, 1):
-        out = outs[1 - i]
-        per_contender.append({'rc': rcs[i], 'bytes': len(out),
-            'has_mismatch': b'config mismatch' in out.lower(),
-            'exited_before_drain': exited_before[1 - i]})
-    loser_ok = any(c['rc'] == 1 and c['has_mismatch'] for c in per_contender)
-    classification = ('loser_mismatch_ok' if loser_ok else
-        'loser_diagnostic_missing' if any(c['rc'] == 1 for c in per_contender) else
-        'loser_exit_code_not_1')
-    inst_after = json.loads(desc.read_text()).get('instanceId') if desc.exists() else None
-    check('cold_diff_config_single_winner', sorted([r for r in rcs if r is not None]) == [0, 1] and loser_ok and bool(inst_after),
-          {'rcs': rcs, 'loser_mismatch': loser_ok, 'classification': classification,
-           'contenders': per_contender, 'inst': inst_after})
-    origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
-    rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
-    check('cold_diff_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
+    try:
+        # Same-config cold pair: one instance, both exit 0.
+        base, env, work, desc = scratch('cold-same', 'splash-fixture-planner')
+        masters, procs = launch_pair(base, [env, env])
+        pty_read(masters[0], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        inst = None
+        if desc.exists():
+            try:
+                inst = json.loads(desc.read_text()).get('instanceId')
+            except Exception:
+                inst = None
+        pty_read(masters[1], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        rc1 = exit_pi(procs[0], masters[0], cap(10), bytearray())
+        rc2 = exit_pi(procs[1], masters[1], cap(10), bytearray())
+        close_masters(masters)
+        inst_after = json.loads(desc.read_text()).get('instanceId') if desc.exists() else None
+        origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
+        check('cold_same_config_single_instance', bool(inst) and inst == inst_after and rc1 == 0 and rc2 == 0,
+              {'inst': inst, 'inst_after': inst_after, 'rc1': rc1, 'rc2': rc2})
+        rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
+        check('cold_same_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
+    finally:
+        for _e in COLD_NAMESPACES:
+            if _e['name'] == base.name and not _e.get('_cleaned'):
+                try: cleanup_cold_namespace(_e, splash_man)
+                except Exception: pass
+                if not CLEANUP.get('cold:'+_e['name'], {}).get('verified_gone'):
+                    check('cold_%s_cleanup' % _e['name'].replace('-', '_'), False, {'cleanup': CLEANUP.get('cold:'+_e['name'])})
+    try:
+        # Differing-config cold pair: exactly one winner, one natural mismatch.
+        base, env, work, desc = scratch('cold-diff', 'splash-fixture-planner')
+        env_alt = dict(env)
+        alt_cfg = base / 'alt.yaml'
+        _cold_write_config(alt_cfg, 'splash-fixture-other', str(base / 'alt-requests.jsonl'),
+                           20000 + (os.getpid() % 20000) + 1)
+        env_alt['PI_SPLASH_SWAP_CONFIG'] = str(alt_cfg)
+        masters, procs = launch_pair(base, [env, env_alt])
+        # Loser exits naturally; winner stays in Pi until we /quit it. Read the
+        # alt contender first: it must self-exit with code 1 + diagnostic, or the
+        # normal contender if it loses (order-independent).
+        # Drain both contenders interleaved: sequential draining loses the
+        # loser's stderr (PTY buffer is discarded when its slave closes).
+        # Keep outs[0]=contender 1, outs[1]=contender 0 as below.
+        outs, exited_before = drain_contenders_parallel([procs[1], procs[0]], [masters[1], masters[0]], min(time.monotonic() + cap(15), DEADLINE))
+        # Any still-running contender is the winner: boot-drain then /quit it.
+        winner_rc = None
+        for idx in (0, 1):
+            if procs[idx].poll() is None:
+                pty_read(masters[idx], min(time.monotonic() + cap(10), DEADLINE), quiet_ms=1500)
+                winner_rc = exit_pi(procs[idx], masters[idx], cap(10), bytearray())
+        close_masters(masters)
+        rcs = [procs[0].returncode, procs[1].returncode]
+        # outs[0] is contender 1 (alt), outs[1] contender 0; winner output drained separately.
+        # outs[0]=contender 1, outs[1]=contender 0. Sanitized classification
+        # only (codes, booleans, byte counts, exit timing): never raw output.
+        per_contender = []
+        for i in (0, 1):
+            out = outs[1 - i]
+            per_contender.append({'rc': rcs[i], 'bytes': len(out),
+                'has_mismatch': b'config mismatch' in out.lower(),
+                'exited_before_drain': exited_before[1 - i]})
+        loser_ok = any(c['rc'] == 1 and c['has_mismatch'] for c in per_contender)
+        classification = ('loser_mismatch_ok' if loser_ok else
+            'loser_diagnostic_missing' if any(c['rc'] == 1 for c in per_contender) else
+            'loser_exit_code_not_1')
+        inst_after = json.loads(desc.read_text()).get('instanceId') if desc.exists() else None
+        check('cold_diff_config_single_winner', sorted([r for r in rcs if r is not None]) == [0, 1] and loser_ok and bool(inst_after),
+              {'rcs': rcs, 'loser_mismatch': loser_ok, 'classification': classification,
+               'contenders': per_contender, 'inst': inst_after})
+        origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
+        rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
+        check('cold_diff_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
 
 
+    finally:
+        for _e in COLD_NAMESPACES:
+            if _e['name'] == base.name and not _e.get('_cleaned'):
+                try: cleanup_cold_namespace(_e, splash_man)
+                except Exception: pass
+                if not CLEANUP.get('cold:'+_e['name'], {}).get('verified_gone'):
+                    check('cold_%s_cleanup' % _e['name'].replace('-', '_'), False, {'cleanup': CLEANUP.get('cold:'+_e['name'])})
 def main():
     global DEADLINE, RUN_ORIGIN, RUN_ROOT
     DEADLINE = time.monotonic() + BUDGET

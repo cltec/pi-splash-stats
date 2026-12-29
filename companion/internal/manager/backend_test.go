@@ -613,6 +613,30 @@ func TestNativeDrainStateRejectsDuplicateKeys(t *testing.T) {
 	}
 }
 
+func TestRunningRejectsCaseVariantKeys(t *testing.T) {
+	cases := map[string]string{
+		"capital top-level":        `{"Running":[]}`,
+		"mixed top-level override": `{"running":[],"Running":[{"model":"x","state":"ready","proxy":"","cmd":""}]}`,
+		"entry capital proxy":      `{"running":[{"model":"m","state":"ready","Proxy":"http://127.0.0.1:1"}]}`,
+		"entry mixed proxy":        `{"running":[{"model":"m","state":"ready","proxy":"","Proxy":"http://127.0.0.1:1"}]}`,
+		"entry non-string model":   `{"running":[{"model":1,"state":"ready","proxy":"","cmd":""}]}`,
+		"canonical":                `{"running":[{"model":"m","state":"ready","proxy":"http://127.0.0.1:9","cmd":"x"}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }))
+			defer srv.Close()
+			b := &Backend{origin: srv.URL, client: loopbackClient()}
+			entries, err := b.Running(context.Background())
+			if name == "canonical" {
+				if err != nil || len(entries) != 1 || entries[0].Proxy != "http://127.0.0.1:9" { t.Fatalf("canonical = %+v err=%v", entries, err) }
+				return
+			}
+			if err == nil { t.Fatalf("Running() accepted case-variant %s", body) }
+		})
+	}
+}
+
 func TestWarmReadyUsesTaggedRouteAndAuth(t *testing.T) {
 	fb := newFakeBackend(t)
 	b := &Backend{origin: fb.server.URL, token: fb.token, client: loopbackClient()}

@@ -136,9 +136,22 @@ func cliStop() int {
 		return 1
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "splash-man: stop response truncated: %v\n", err)
+		return 1
+	}
+	if resp.ContentLength >= 0 && int64(len(body)) != resp.ContentLength {
+		fmt.Fprintf(os.Stderr, "splash-man: stop response incomplete: got %d bytes, Content-Length %d\n", len(body), resp.ContentLength)
+		return 1
+	}
 	if resp.StatusCode != 200 {
 		fmt.Fprintf(os.Stderr, "splash-man: stop declined (%d): %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
+		return 1
+	}
+	var ack map[string]any
+	if err := json.Unmarshal(body, &ack); err != nil || ack["phase"] != "stopped" {
+		fmt.Fprintf(os.Stderr, "splash-man: stop response not a complete ack: %s\n", strings.TrimSpace(string(body)))
 		return 1
 	}
 	fmt.Println("phase: stopped (drained)")

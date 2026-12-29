@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { Agent } from "node:http";
 import { ManagerClient } from "../../src/manager-client.ts";
 
 const INSTANCE = "inst-abc";
@@ -150,6 +151,29 @@ test("pinned probe: credentialed state reuses hello socket (real transport)", as
     const client = new ManagerClient({ origin, instanceId: INSTANCE, token: TOKEN, fingerprint: "fp-abc", deadlineMs: 2000 });
     assert.equal(await client.attest(MODEL_ID), true);
     assert.equal(connections(), 1); assert.equal(seen[0].auth, null); assert.equal(seen[1].auth, `Bearer ${TOKEN}`);
+  } finally { server.closeAllConnections?.(); await new Promise<void>((r) => server.close(() => r())); }
+});
+
+test("pinned probe: silent pool loss after hello -> no bearer, no redial", async () => {
+  // Server advertises keepalive (no Connection: close). Stubbing keepSocketAlive
+  // to refuse reuse silently evicts hello's socket; a constructor-option
+  // createConnection is ignored by Node, so native Agent would redial and send
+  // the bearer on socket 2.
+  const proto = Agent.prototype as unknown as { keepSocketAlive: () => boolean };
+  const orig = proto.keepSocketAlive;
+  const { server, seen, origin, connections } = await startServer((req, res) => {
+    if (req.url === "/manager/v1/hello") { res.setHeader("connection", "keep-alive"); res.end(JSON.stringify({ schema: 1, instanceId: INSTANCE })); return; }
+    res.end("{}");
+  });
+  try {
+    proto.keepSocketAlive = () => false;
+    try {
+      const client = new ManagerClient({ origin, instanceId: INSTANCE, token: TOKEN, fingerprint: "fp-abc", deadlineMs: 2000 });
+      assert.equal(await client.attest(MODEL_ID), false);
+    } finally { proto.keepSocketAlive = orig; }
+    assert.equal(connections(), 1, "exactly one dial");
+    assert.equal(seen.length, 1, "only hello sent");
+    assert.equal(seen[0].auth, null);
   } finally { server.closeAllConnections?.(); await new Promise<void>((r) => server.close(() => r())); }
 });
 

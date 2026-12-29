@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -118,6 +119,7 @@ type Service struct {
 	draining         bool
 	listener         net.Listener
 	server           *http.Server
+	serverPending    bool // server shutdown deferred until after stop ack flush
 	running          bool
 }
 
@@ -488,17 +490,16 @@ func (s *Service) handler() http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), s.DrainTimeout+5*time.Second)
 		defer cancel()
-		// Do not notify onStopped inside Shutdown here: that callback exits
-		// the foreground daemon, which would race (and truncate) the response
-		// this handler still owes the client. Shutdown performs the drain
-		// and graceful server shutdown; notify only after flush below.
-		if err := s.shutdown(ctx, false); err != nil {
+		// Drain + backend stop only: do NOT shut down the HTTP server here
+		// (srv.Shutdown waits for this handler) and do not notify until the
+		// ack is fully framed and flushed. Foreground Shutdown then
+		// gracefully shuts the server down post-handler.
+		if err := s.shutdown(ctx, false, false); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "drain_timeout", err.Error())
 			return
 		}
-		writeJSONResp(w, http.StatusOK, map[string]any{"schema": DescriptorSchema, "phase": PhaseStopped})
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
+		if err := writeFramedJSONResp(w, http.StatusOK, map[string]any{"schema": DescriptorSchema, "phase": PhaseStopped}); err != nil {
+			return // truncated ack: never signal exit
 		}
 		s.signalStopped()
 	}))
@@ -582,6 +583,33 @@ func writeJSONResp(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeFramedJSONResp writes a fully framed response: explicit
+// Content-Length, complete body, then Flush. Any write/flush error is
+// reported so callers can refrain from side effects (e.g. signalling exit).
+func writeFramedJSONResp(w http.ResponseWriter, code int, v any) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(code)
+	for len(body) > 0 {
+		n, err := w.Write(body)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		body = body[n:]
+	}
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	return nil
 }
 
 // serveChat applies admission (drain/busy, known model, ready identity) and
@@ -797,7 +825,7 @@ func (s *Service) firstModelID() string {
 // cancels accepted work: a drain timeout declines the operation and reopens
 // admission.
 func (s *Service) Shutdown(ctx context.Context) error {
-	return s.shutdown(ctx, true)
+	return s.shutdown(ctx, true, true)
 }
 
 // signalStopped fires the onStopped callback exactly once.
@@ -811,8 +839,22 @@ func (s *Service) signalStopped() {
 	}
 }
 
-func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool) error {
+func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool, stopServer bool) error {
 	s.mu.Lock()
+	if !s.running && s.serverPending && stopServer {
+		var srv = s.server
+		s.server, s.serverPending, s.listener = nil, false, nil
+		s.mu.Unlock()
+		shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = srv.Shutdown(shutdownCtx)
+		cancel()
+		_ = os.Remove(filepath.Join(s.runtimeDir(), DescriptorFileName))
+		_ = os.Remove(filepath.Join(s.runtimeDir(), ActiveConfigFileName))
+		if notifyOnSuccess {
+			s.signalStopped()
+		}
+		return nil
+	}
 	if !s.running {
 		s.mu.Unlock()
 		return nil
@@ -886,20 +928,26 @@ func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool) error {
 	}
 	srv := s.server
 	s.mu.Lock()
-	s.server = nil
+	if stopServer {
+		s.server = nil
+	} else if srv != nil {
+		s.serverPending = true
+	}
 	s.listener = nil
 	s.running = false
 	s.phase = PhaseStopped
 	s.readyModelID = ""
 	s.revision++
 	s.mu.Unlock()
-	if srv != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = srv.Shutdown(shutdownCtx)
-		cancel()
+	if stopServer {
+		if srv != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = srv.Shutdown(shutdownCtx)
+			cancel()
+		}
+		_ = os.Remove(filepath.Join(dir, DescriptorFileName))
+		_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
 	}
-	_ = os.Remove(filepath.Join(dir, DescriptorFileName))
-	_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
 	if notifyOnSuccess {
 		s.signalStopped()
 	}
