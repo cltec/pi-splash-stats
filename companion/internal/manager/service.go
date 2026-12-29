@@ -491,16 +491,16 @@ func (s *Service) handler() http.Handler {
 		ctx, cancel := context.WithTimeout(context.Background(), s.DrainTimeout+5*time.Second)
 		defer cancel()
 		// Drain + backend stop only: do NOT shut down the HTTP server here
-		// (srv.Shutdown waits for this handler) and do not notify until the
-		// ack is fully framed and flushed. Foreground Shutdown then
+		// (srv.Shutdown waits for this handler). Foreground Shutdown then
 		// gracefully shuts the server down post-handler.
 		if err := s.shutdown(ctx, false, false); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "drain_timeout", err.Error())
 			return
 		}
-		if err := writeFramedJSONResp(w, http.StatusOK, map[string]any{"schema": DescriptorSchema, "phase": PhaseStopped}); err != nil {
-			return // truncated ack: never signal exit
-		}
+		// Drain already succeeded: notify the foreground finalize even if
+		// the ack cannot be flushed (e.g. client disconnect); the send is
+		// best-effort and must not suppress finalization.
+		_ = writeFramedJSONResp(w, http.StatusOK, map[string]any{"schema": DescriptorSchema, "phase": PhaseStopped})
 		s.signalStopped()
 	}))
 	mux.HandleFunc("/v1/chat/completions", s.authed(func(w http.ResponseWriter, r *http.Request) {
@@ -861,24 +861,32 @@ func (s *Service) finalizePending(ctx context.Context, notifyOnSuccess bool) err
 		_ = srv.Shutdown(shutdownCtx)
 		cancel()
 	}
-	_ = os.Remove(filepath.Join(dir, DescriptorFileName))
-	_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
+	s.removeOwnRuntimeFiles(dir)
 	if notifyOnSuccess {
 		s.signalStopped()
 	}
 	return nil
 }
 
-func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool, stopServer bool) error {
-	if !s.running && stopServer {
-		s.mu.Lock()
-		pending := s.serverPending
-		s.mu.Unlock()
-		if pending {
-			return s.finalizePending(ctx, notifyOnSuccess)
-		}
+// removeOwnRuntimeFiles unlinks descriptor.json and active-config-path only
+// when the on-disk descriptor is readable and belongs to this instance.
+// An unreadable or replacement descriptor is left untouched. Caller must
+// hold the ownership lock.
+func (s *Service) removeOwnRuntimeFiles(dir string) {
+	d, err := LoadDescriptor(dir)
+	if err != nil || d.InstanceID != s.instanceID {
+		return
 	}
+	_ = os.Remove(filepath.Join(dir, DescriptorFileName))
+	_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
+}
+
+func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool, stopServer bool) error {
 	s.mu.Lock()
+	if stopServer && !s.running && s.serverPending {
+		s.mu.Unlock()
+		return s.finalizePending(ctx, notifyOnSuccess)
+	}
 	if !s.running {
 		s.mu.Unlock()
 		return nil
@@ -950,8 +958,8 @@ func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool, stopServer
 		s.backend = nil
 		s.mu.Unlock()
 	}
-	srv := s.server
 	s.mu.Lock()
+	srv := s.server
 	if stopServer {
 		s.server = nil
 	} else if srv != nil {
@@ -969,8 +977,7 @@ func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool, stopServer
 			_ = srv.Shutdown(shutdownCtx)
 			cancel()
 		}
-		_ = os.Remove(filepath.Join(dir, DescriptorFileName))
-		_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
+		s.removeOwnRuntimeFiles(dir)
 	}
 	if notifyOnSuccess {
 		s.signalStopped()

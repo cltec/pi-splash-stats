@@ -183,8 +183,8 @@ func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
 		}
 		return -1
 	}
-	if idx("write") < 0 || idx("flush") < 0 || idx("flush") < idx("write") {
-		t.Fatalf("response order events=%v, want write before flush", events)
+	if idx("write") < 0 || idx("flush") < 0 || idx("flush") < idx("write") || events[len(events)-1] != "flush" {
+		t.Fatalf("response order events=%v, want write before flush as last event", events)
 	}
 }
 
@@ -1575,10 +1575,12 @@ func TestStopDeclinesOnTrailingGarbageNativeStatus(t *testing.T) {
 func TestDeferredFinalizerWaitsForOwnershipLock(t *testing.T) {
 	s := newTestService(t, testCfgModels())
 	dir := s.runtimeDir()
-	for _, name := range []string{DescriptorFileName, ActiveConfigFileName} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	own := Descriptor{Schema: DescriptorSchema, InstanceID: s.instanceID, Origin: "http://127.0.0.1:1", Token: "t", PID: os.Getpid()}
+	if err := PublishDescriptor(dir, own); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ActiveConfigFileName), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1624,5 +1626,89 @@ func TestDeferredFinalizerWaitsForOwnershipLock(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, DescriptorFileName)); !os.IsNotExist(err) {
 		t.Fatalf("descriptor remains: %v", err)
+	}
+}
+
+type flushFailWriter struct {
+	httptest.ResponseRecorder
+	flushed atomic.Bool
+}
+
+func (w *flushFailWriter) Flush() {}
+func (w *flushFailWriter) FlushError() error {
+	w.flushed.Store(true)
+	return errors.New("simulated flush failure")
+}
+
+func TestStopNotifiesForegroundEvenWhenFlushFails(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	notified := make(chan struct{})
+	var once sync.Once
+	s.SetOnStopped(func() { once.Do(func() { close(notified) }) })
+	req, _ := http.NewRequest(http.MethodPost, "/manager/v1/stop", nil)
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	rec := &flushFailWriter{}
+	s.handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("stop status = %d, want 200", rec.Code)
+	}
+	if !rec.flushed.Load() {
+		t.Fatal("FlushError was not invoked")
+	}
+	select {
+	case <-notified:
+	case <-time.After(2 * time.Second):
+		t.Fatal("onStopped not fired after flush failure (drain already succeeded)")
+	}
+}
+
+func TestDeferredFinalizerPreservesReplacementRuntimeFiles(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	dir := s.runtimeDir()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}
+	go func() { _ = srv.Serve(ln) }()
+	s.mu.Lock()
+	s.server = srv
+	s.serverPending = true
+	s.mu.Unlock()
+	// Replacement publishes its own descriptor + active config before finalizer runs.
+	repl, err := NewDescriptor("http://127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishDescriptor(dir, repl); err != nil {
+		t.Fatal(err)
+	}
+	wantActive := []byte("/replacement/config.yaml\n")
+	if err := os.WriteFile(filepath.Join(dir, ActiveConfigFileName), wantActive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Shutdown(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("finalizer: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("finalizer did not complete")
+	}
+	got, err := LoadDescriptor(dir)
+	if err != nil || got.InstanceID != repl.InstanceID {
+		t.Fatalf("replacement descriptor lost: got %+v err=%v want instance %s", got, err, repl.InstanceID)
+	}
+	act, err := os.ReadFile(filepath.Join(dir, ActiveConfigFileName))
+	if err != nil || string(act) != string(wantActive) {
+		t.Fatalf("replacement active config lost: %q err=%v", act, err)
+	}
+	s.mu.Lock()
+	pending := s.serverPending
+	s.mu.Unlock()
+	if pending {
+		t.Fatal("pending not cleared")
 	}
 }

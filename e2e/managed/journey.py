@@ -467,21 +467,40 @@ def _descendants_of(roots):
         for c in children.get(pid, []): out.append(c); stack.append(c)
     return out
 
-def _is_serve_cmd(cmd, splash_man):
-    toks = cmd.split()
-    return "__serve" in toks and any(os.path.realpath(tok) == os.path.realpath(splash_man) for tok in toks)
+def _proc_cwd(pid):
+    try:
+        return os.path.realpath(os.readlink("/proc/%d/cwd" % pid))
+    except OSError: pass
+    try:
+        r = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5)
+        for line in r.stdout.splitlines():
+            if line.startswith("n"): return os.path.realpath(line[1:])
+    except Exception: pass
+    return None
 
-def _capture_daemon_identity(entry, splash_man, roots):
-    """While launchers are live: find __serve descendants by ancestry only
-    (never descriptor pid), record pid + birth + command. Also capture
-    origin (URL only) independently for listener-closed proof."""
-    if not entry.get("desc"):
-        return
-    for pid in _descendants_of(roots):
-        info = _proc_info(pid)
-        if info and _is_serve_cmd(info["command"], splash_man) and pid not in owned_pids:
-            entry["daemon_identity"] = {"pid": pid, "birth": info["birth"], "command": info["command"]}
-            break
+def _is_serve_cmd(cmd, splash_man):
+    # Exact argv only: [binary, __serve] — no substring / contains match.
+    toks = cmd.split()
+    return len(toks) == 2 and toks[1] == "__serve" and os.path.realpath(toks[0]) == os.path.realpath(splash_man)
+
+def _find_owned_daemon(entry, splash_man):
+    """Ownership independent of ancestry and descriptor: scan all processes
+    for exact argv + exact isolated scratch cwd (entry['work']). The binary
+    is built once per run into a unique temp dir, so argv+work identifies
+    this namespace's detached daemon even after its launcher exited."""
+    work = os.path.realpath(entry["work"]) if entry.get("work") else None
+    if not work: return None
+    for pid, _ppid, cmd in _ps_rows():
+        if pid in owned_pids or not _is_serve_cmd(cmd, splash_man): continue
+        if _proc_cwd(pid) == work:
+            info = _proc_info(pid)
+            if info: return {"pid": pid, "birth": info["birth"], "command": info["command"], "cwd": work}
+    return None
+
+def _capture_daemon_identity(entry, splash_man, roots=None):
+    # Roots/ancestry deliberately unused: ownership comes from argv+cwd.
+    ident = _find_owned_daemon(entry, splash_man)
+    if ident: entry["daemon_identity"] = ident
     try:
         d = json.loads(Path(entry["desc"]).read_text())
         if d.get("origin"): entry["origin"] = d["origin"]
@@ -491,8 +510,9 @@ def _identity_still_valid(entry, splash_man):
     ident = entry.get("daemon_identity")
     if not ident: return False
     info = _proc_info(ident["pid"])
-    return bool(info and info["birth"] == ident["birth"] and info["command"] == ident["command"]
-                and _is_serve_cmd(info["command"], splash_man) and ident["pid"] not in owned_pids)
+    return bool(info and info["birth"] == ident.get("birth") and info["command"] == ident.get("command")
+                and _is_serve_cmd(info["command"], splash_man) and ident["pid"] not in owned_pids
+                and _proc_cwd(ident["pid"]) == os.path.realpath(entry["work"]))
 
 def _cold_gone(entry, splash_man, env, work, deadline=5.0):
     """Verified gone only: plain-text `phase: stopped` + descriptor absent +
@@ -526,8 +546,8 @@ def cleanup_cold_namespace(entry, splash_man, signal_fn=None):
     if rec.get("attempts", 0) >= 3: return False
     rec["attempts"] += 1
     env, work = entry["env"], entry["work"]
-    if not entry.get("daemon_identity") and entry.get("_live_roots"):
-        _capture_daemon_identity(entry, splash_man, entry["_live_roots"])
+    # No ancestry/descriptor dependency: re-derive from argv+cwd below,
+    # after the launcher may already have exited.
     try:
         before = json.loads(Path(entry["desc"]).read_text())
         if before.get("origin"): entry["origin"] = before["origin"]
@@ -540,6 +560,13 @@ def cleanup_cold_namespace(entry, splash_man, signal_fn=None):
         except Exception: rec["stop_rc"] = -1
         if _cold_gone(entry, splash_man, env, work):
             entry["_cleaned"] = True; rec["verified_gone"] = True; return True
+    # Find the owned detached daemon fresh (bounded poll), not from any
+    # captured ancestry/descriptor identity, then re-verify before signals.
+    for _ in range(10):
+        if not entry.get("daemon_identity"):
+            entry["daemon_identity"] = _find_owned_daemon(entry, splash_man)
+        if entry.get("daemon_identity"): break
+        time.sleep(0.2)
     if _identity_still_valid(entry, splash_man):
         pid = entry["daemon_identity"]["pid"]
         rec["forced"] = [pid]
@@ -552,6 +579,13 @@ def cleanup_cold_namespace(entry, splash_man, signal_fn=None):
             time.sleep(0.25)
         if _cold_gone(entry, splash_man, env, work):
             entry["_cleaned"] = True; rec["verified_gone"] = True; return True
+        # Scan-absence proof only when no origin/descriptor exists to
+        # prove via status; known-origin cases must pass _cold_gone.
+        if not entry.get("origin") and not Path(entry["desc"]).exists():
+            for _ in range(5):
+                if _find_owned_daemon(entry, splash_man) is None:
+                    entry["_cleaned"] = True; rec["verified_gone"] = True; return True
+                time.sleep(0.2)
     rec["verified_gone"] = False
     return False
 
@@ -611,11 +645,7 @@ def cold_contention(splash_man, package_dir):
         barrier.write_text('go')
         for _e in COLD_NAMESPACES:
             if _e['name'] == base.name:
-                _e['_live_roots'] = [p.pid for p in procs]
-                for _ in range(40):
-                    _capture_daemon_identity(_e, splash_man, _e['_live_roots'])
-                    if _e.get('daemon_identity') and _e.get('origin'): break
-                    time.sleep(0.2)
+                _capture_daemon_identity(_e, splash_man)  # best-effort only; cleanup re-derives
         return masters, procs
     def close_masters(masters):
         for m in masters:
@@ -644,9 +674,14 @@ def cold_contention(splash_man, package_dir):
         close_masters(masters)
         inst_after = json.loads(desc.read_text()).get('instanceId') if desc.exists() else None
         origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
+        for _e in COLD_NAMESPACES:
+            if _e['name'] == base.name and origin: _e['origin'] = origin
         check('cold_same_config_single_instance', bool(inst) and inst == inst_after and rc1 == 0 and rc2 == 0,
               {'inst': inst, 'inst_after': inst_after, 'rc1': rc1, 'rc2': rc2})
         rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
+        if rc_stop == 0 and gone:
+            for _e in COLD_NAMESPACES:
+                if _e['name'] == base.name: _e['_cleaned'] = True
         check('cold_same_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
     finally:
         for _e in COLD_NAMESPACES:
@@ -697,7 +732,12 @@ def cold_contention(splash_man, package_dir):
               {'rcs': rcs, 'loser_mismatch': loser_ok, 'classification': classification,
                'contenders': per_contender, 'inst': inst_after})
         origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
+        for _e in COLD_NAMESPACES:
+            if _e['name'] == base.name and origin: _e['origin'] = origin
         rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
+        if rc_stop == 0 and gone:
+            for _e in COLD_NAMESPACES:
+                if _e['name'] == base.name: _e['_cleaned'] = True
         check('cold_diff_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
 
 
