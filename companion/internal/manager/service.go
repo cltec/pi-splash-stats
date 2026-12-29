@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -36,16 +37,15 @@ const (
 )
 
 // VerifiedMetadata mirrors the shared protocol's nullable capability proof.
-// Task 1 leaves it null; later slices populate it from actual verification.
 type VerifiedMetadata struct {
-	ConfigGeneration               int      `json:"configGeneration"`
-	ContextWindow                  int      `json:"contextWindow"`
-	MaxTokens                      int      `json:"maxTokens"`
-	Input                          []string `json:"input"`
-	Reasoning                      bool     `json:"reasoning"`
-	ThinkingLevelMap               any      `json:"thinkingLevelMap"`
-	SupportsMidConvoSystemMessages bool     `json:"supportsMidConvoSystemMessages"`
-	Fingerprint                    string   `json:"fingerprint"`
+	ConfigGeneration               int               `json:"configGeneration"`
+	ContextWindow                  int               `json:"contextWindow"`
+	MaxTokens                      int               `json:"maxTokens"`
+	Input                          []string          `json:"input"`
+	Reasoning                      bool              `json:"reasoning"`
+	ThinkingLevelMap               map[string]string `json:"thinkingLevelMap"`
+	SupportsMidConvoSystemMessages bool              `json:"supportsMidConvoSystemMessages"`
+	Fingerprint                    string            `json:"fingerprint"`
 }
 
 // OperationState mirrors the shared protocol operation object (null until used).
@@ -103,6 +103,7 @@ type Service struct {
 	backend         *Backend
 	chatOverride    func(ctx context.Context, payload []byte, w io.Writer) error
 
+	warmMu           sync.Mutex // serializes the initial choice and intentional load
 	mu               sync.Mutex
 	onStopped        func() // invoked once when a stop succeeds
 	stoppedNotified  bool
@@ -378,16 +379,17 @@ func (s *Service) writeAdmissionRefusal(w http.ResponseWriter, stopped bool) {
 // helloMatches probes a candidate manager origin WITHOUT credentials (hello
 // receives none) and compares the returned instance identity.
 func helloMatches(ctx context.Context, origin, wantInstance string) bool {
-	if origin == "" {
+	client := loopbackClient()
+	defer client.CloseIdleConnections()
+	return probeHello(ctx, client, origin, wantInstance)
+}
+
+func probeHello(ctx context.Context, client *http.Client, origin, wantInstance string) bool {
+	if wantInstance == "" || ValidateOrigin(origin) != nil {
 		return false
 	}
-	if err := ValidateOrigin(origin); err != nil {
-		return false
-	}
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect },
-		Timeout:       2 * time.Second,
-	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/manager/v1/hello", nil)
 	if err != nil {
 		return false
@@ -404,8 +406,8 @@ func helloMatches(ctx context.Context, origin, wantInstance string) bool {
 		Schema     int    `json:"schema"`
 		InstanceID string `json:"instanceId"`
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if json.Unmarshal(body, &hello) != nil {
+	body, err := readCapped(resp.Body, 4096)
+	if err != nil || json.Unmarshal(body, &hello) != nil {
 		return false
 	}
 	return hello.Schema == DescriptorSchema && hello.InstanceID == wantInstance
@@ -436,12 +438,14 @@ func (s *Service) StateSnapshot() StateResponse {
 			phase = "ready"
 			if caps := s.caps; caps != nil { // caller holds s.mu
 				verified = &VerifiedMetadata{
-					ConfigGeneration: s.configGeneration,
-					ContextWindow:    caps.ContextWindow,
-					MaxTokens:        DefaultOutputCeiling,
-					Input:            append([]string{}, caps.Input...),
-					Reasoning:        caps.Reasoning,
-					Fingerprint:      caps.Fingerprint,
+					ConfigGeneration:               s.configGeneration,
+					ContextWindow:                  caps.ContextWindow,
+					MaxTokens:                      DefaultOutputCeiling,
+					Input:                          append([]string{}, caps.Input...),
+					Reasoning:                      caps.Reasoning,
+					ThinkingLevelMap:               maps.Clone(caps.ThinkingLevelMap),
+					SupportsMidConvoSystemMessages: caps.SupportsMidConvoSystemMessages,
+					Fingerprint:                    caps.Fingerprint,
 				}
 			}
 		}
@@ -620,7 +624,10 @@ func (s *Service) serveChat(w http.ResponseWriter, r *http.Request) {
 			"request must carry the verified model fingerprint (X-Splash-Man-Model-Fingerprint)")
 		return
 	}
-	if err := s.ensureReadyModel(r.Context(), modelID); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), s.StartTimeout)
+	err = s.revalidateReadyModel(ctx, modelID, expectedFingerprint)
+	cancel()
+	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "model_not_ready", err.Error())
 		return
 	}
@@ -688,20 +695,23 @@ func (s *Service) knownModel(id string) bool {
 	return false
 }
 
-// ensureReadyModel guarantees a verified ready model before forwarding: the
-// requested one when known, otherwise the first canonical sorted ID. It never
-// claims readiness for a wrong Splash ID or owner (VerifyReadyModel fails closed).
+// ensureReadyModel allows an intentional initial warm only from the launcher.
+// Once selected, the model may only be passively revalidated in this slice.
 func (s *Service) ensureReadyModel(ctx context.Context, requested string) error {
-	s.mu.Lock()
-	ready := s.readyModelID
-	s.mu.Unlock()
-	if ready == requested && s.backend != nil && s.backend.Origin() != "" {
-		return nil
+	ready, caps := s.readyProof()
+	if ready == "" {
+		s.warmMu.Lock()
+		defer s.warmMu.Unlock()
+		ready, caps = s.readyProof()
 	}
-	// Task 1 manages one verified model: inference for a different model while
-	// one is ready is a conflict, not an implicit switch.
-	if ready != "" && requested != "" && requested != ready {
-		return fmt.Errorf("model %q conflicts with the ready model %q; no automatic switching in this slice", requested, ready)
+	if ready != "" {
+		if requested == "" {
+			requested = ready
+		}
+		return s.revalidateReadyModel(ctx, requested, caps.Fingerprint)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	target := requested
 	if target == "" {
@@ -730,6 +740,27 @@ func (s *Service) ensureReadyModel(ctx context.Context, requested string) error 
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Service) readyProof() (string, *Capabilities) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readyModelID, s.caps
+}
+
+func (s *Service) revalidateReadyModel(ctx context.Context, target, fingerprint string) error {
+	ready, _ := s.readyProof()
+	if ready == "" || target != ready {
+		return fmt.Errorf("model %q conflicts with the ready model %q; no automatic switching in this slice", target, ready)
+	}
+	vm, err := s.backend.VerifyReadyModel(ctx, target, s.splashIDFor(target))
+	if err != nil {
+		return err
+	}
+	if vm.Capabilities.Fingerprint != fingerprint {
+		return errors.New("verified Splash capabilities changed")
+	}
+	return ctx.Err()
 }
 
 func (s *Service) splashIDFor(canonicalID string) string {

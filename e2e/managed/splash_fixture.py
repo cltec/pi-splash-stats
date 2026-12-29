@@ -25,7 +25,7 @@ PACE_MS = int(os.environ.get("SPLASH_FIXTURE_PACE_MS", "120"))
 # Upstream-reported capability fields the manager verifies and fingerprints.
 CONTEXT_LENGTH = 65536
 MODALITIES = ["text"]
-REASONING = False
+REASONING = {"thinks": None, "efforts": [], "default": None}
 
 
 def record(entry):
@@ -72,11 +72,12 @@ class Handler(BaseHTTPRequestHandler):
                 "model": MODEL_ID,
                 "active_requests": 0,
                 "transport": {"status_stale": False},
+                "chat_template": {"later_system": "unsupported"},
             })
         elif path == "/v1/models":
             self._send_json(200, {"object": "list", "data": [
                 {"id": MODEL_ID, "object": "model", "owned_by": "splash",
-                 "context_length": CONTEXT_LENGTH, "modalities": MODALITIES,
+                 "context_length": CONTEXT_LENGTH, "input_modalities": MODALITIES,
                  "reasoning": REASONING}]})
         else:
             self._send_json(404, {"error": {"code": "not_found", "message": "no route"}})

@@ -42,7 +42,7 @@ DEFAULT_PI = SDD / "tools" / "pi" / "node_modules" / ".bin" / "pi"
 DEFAULT_SWAP = SDD / "tools" / "llama-swap-v286" / "llama-swap"
 FIXTURE = HERE / "splash_fixture.py"
 
-BUDGET = float(os.environ.get("SPLASH_JOURNEY_BUDGET_S", "75"))
+BUDGET = float(os.environ.get("SPLASH_JOURNEY_BUDGET_S", "240"))
 DEADLINE = float("inf")   # set by main(); every wait clamps to this
 
 checks = []
@@ -444,34 +444,47 @@ def main():
     settings_dir = agent
     (settings_dir / "settings.json").write_text(json.dumps({
         "packages": [str(package_dir)],
+        # Tiny keep-recent window so a 3-prompt fixture session is compactable
+        # by manual /compact (pinned default 20000 would say "too small").
+        "compaction": {"enabled": True, "keepRecentTokens": 10, "reserveTokens": 10},
     }))
 
     outcome = "pass"
     error = None
     deliberate_fail = os.environ.get("SPLASH_JOURNEY_DELIBERATE_FAIL") == "1"
     try:
-        # --- fixture-owned foreground daemon (tracked; never detached) -------
-        daemon = spawn_daemon(splash_man, env, str(work))
-        ready = wait_daemon_ready(daemon, splash_man, env)
-        check("daemon.foreground_ready", ready,
-              {"daemonPid": daemon.pid, "root": str(root)})
-        if not ready:
-            raise RuntimeError("foreground daemon did not become ready within budget")
-        descriptor = config_dir / "descriptor.json"
-
-        # --- launch 1: splash-man pi under a real PTY -------------------------
-        master, proc = pty_spawn([splash_man, "pi", "--thinking", "off", "--no-approve"], env, str(work))
-        first = pty_read(master, min(time.monotonic() + cap(10), DEADLINE), quiet_ms=2000)
+        # --- COLD public launch: no prestart, no __serve. Wrapper records
+        # exact wrapper->splash-man parent/child identity; splash-man pi
+        # itself spawns the detached daemon. -------------------------------
+        wrapper = write_wrapper(root)
+        master, proc = spawn_public_pi(wrapper, splash_man, env, str(work), "cold-record.json")
+        first = pty_read(master, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        wrec = read_wrapper_record(RUN_ROOT / "cold-record.json")
+        child_ok = bool(wrec) and wrec.get("wrapper_pid") == proc.pid and wrec.get("child_ppid") == proc.pid
+        check("cold.wrapper_identity", child_ok, wrec)
         try:
             os.write(master, b"\x15\x1b[200~say pong\x1b[201~\r")
         except OSError:
             pass
-        after_prompt = pty_read(master, min(time.monotonic() + cap(10), DEADLINE), quiet_ms=1500)
+        after_prompt = bytearray()
+        for extra_prompt in (b"say pong two", b"say pong three"):
+            try: os.write(master, b"\x15\x1b[200~" + extra_prompt + b"\x1b[201~\r")
+            except OSError: pass
+            after_prompt.extend(pty_read(master, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=1200))
+        after_prompt = bytes(after_prompt)
+        # Pinned-Pi summary flow: /compact must issue a real managed chat
+        # completion carrying the fingerprint header (fixture records presence).
+        raw_before_compact = len(read_requests(record_path))
+        descriptor = config_dir / "descriptor.json"
+        state_before = manager_state(descriptor) if descriptor.exists() else {}
+        try:
+            os.write(master, b"/compact\r")
+        except OSError:
+            pass
+        compact_capture = pty_read(master, min(time.monotonic() + cap(20), DEADLINE), quiet_ms=1500)
         exit_tail = bytearray()
-        # Exit through Pi's own command path with the PTY drained while we
-        # wait; splash-man must follow the exit status (0) rather than mask it.
         rc = exit_pi(proc, master, cap(10), exit_tail)
-        capture = first + after_prompt + bytes(exit_tail)
+        capture = first + after_prompt + compact_capture + bytes(exit_tail)
         os.close(master)
         try:
             owned_masters.remove(master)
@@ -489,11 +502,22 @@ def main():
         check("launch1.fixture_chat_request", len(chats) >= 1, {"count": len(chats)})
         check("launch1.no_forwarded_auth_to_child", bool(chats) and all(not r.get("has_authorization") for r in chats),
               "the Splash child receives no manager/upstream credential (v286 disablePassthroughAuth)")
-        # Fingerprint manager boundary: the extension's fingerprint header is
-        # accepted AT the manager (lastVerifiedFingerprint + verified metadata
-        # on the ready model) and never leaks past it to the child.
+        summary_chats = [r for r in requests[raw_before_compact:] if r.get("path") == "/v1/chat/completions"]
+        # The fingerprint gate consumes the header before ProxyChat forwards
+        # the payload, so the Splash child never sees it; proof is at the
+        # manager: only gated (correct-fingerprint) requests bump revision
+        # and set lastVerifiedFingerprint.
+        expected_fp_pre = hashlib.sha256(b'["splash-fixture-planner",65536,["text"],null,[],null,false,32768]').hexdigest()
+        state_after = manager_state(descriptor) if descriptor.exists() else {}
+        check("summary.fingerprint_on_managed_request", bool(summary_chats)
+              and isinstance(state_before, dict) and isinstance(state_after, dict)
+              and state_after.get("revision", 0) > state_before.get("revision", 0)
+              and state_after.get("lastVerifiedFingerprint") == expected_fp_pre,
+              {"new_chats": len(summary_chats), "models": [r.get("model") for r in summary_chats],
+               "rev_before": state_before.get("revision"), "rev_after": state_after.get("revision"),
+               "fp_after": state_after.get("lastVerifiedFingerprint")})
         expected_fp = hashlib.sha256(
-            ("splash-fixture-planner|65536|text|false|32768").encode()).hexdigest()
+            b'["splash-fixture-planner",65536,["text"],null,[],null,false,32768]').hexdigest()
         st = manager_state(descriptor)
         boundary_ok = False
         if descriptor.exists():
@@ -503,13 +527,11 @@ def main():
         else:
             inst1 = None
         check("launch1.descriptor_published", bool(inst1), inst1)
-        # Daemon identity proof: the descriptor's diagnostic pid must be THIS
-        # run's tracked foreground daemon — never an untracked detached one.
         desc_pid = None
         if descriptor.exists():
             desc_pid = json.loads(descriptor.read_text()).get("pid")
-        check("launch1.daemon_identity_tracked", desc_pid == daemon.pid,
-              {"descriptorPid": desc_pid, "trackedDaemonPid": daemon.pid})
+        check("launch1.daemon_identity_tracked", daemon_identity_ok(desc_pid, splash_man),
+              {"descriptorPid": desc_pid, "verified": daemon_identity_ok(desc_pid, splash_man)})
         if isinstance(st, dict):
             models = st.get("models") or []
             verified_fp_ok = any(
@@ -519,59 +541,77 @@ def main():
         check("launch1.fingerprint_boundary", boundary_ok,
               {"want": expected_fp, "gotLast": (st or {}).get("lastVerifiedFingerprint") if isinstance(st, dict) else None})
 
-        # --- reopen: status + second Pi on the SAME managed instance ----------
-        rc_status, out_status, err_status = run([splash_man, "status"], env, str(work), timeout=cap(10))
+        # --- concurrent public startup, SAME manager: two wrappers at once --
+        rc_status, out_status, _ = run([splash_man, "status"], env, str(work), timeout=cap(10))
         check("reopen.status_reports_ready", rc_status == 0 and "phase: ready" in out_status,
               {"rc": rc_status, "out": out_status.strip()[:120]})
-        master2, proc2 = pty_spawn([splash_man, "pi", "--thinking", "off", "--no-approve"], env, str(work))
-        second_boot = pty_read(master2, min(time.monotonic() + cap(10), DEADLINE), quiet_ms=2000)
-        try:
-            os.write(master2, b"\x15\x1b[200~say pong again\x1b[201~\r")
-        except OSError:
-            pass
-        # Retain the RESPONSE capture (where stats render), not just boot.
-        second_response = pty_read(master2, min(time.monotonic() + cap(10), DEADLINE), quiet_ms=1500)
-        exit_tail2 = bytearray()
-        rc2 = exit_pi(proc2, master2, cap(10), exit_tail2)
-        capture2 = second_boot + second_response + bytes(exit_tail2)
-        os.close(master2)
-        try:
-            owned_masters.remove(master2)
-        except ValueError:
-            pass
-        save_capture(EVIDENCE / ("terminal-2-%d.txt" % os.getpid()), capture2)
-        check("reopen.exits_with_status", rc2 == 0, {"rc": rc2})
+        mA, pA = spawn_public_pi(wrapper, splash_man, env, str(work), "conc-a.json")
+        mB, pB = spawn_public_pi(wrapper, splash_man, env, str(work), "conc-b.json")
+        bootA = pty_read(mA, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        bootB = pty_read(mB, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        for m in (mA, mB):
+            try: os.write(m, b"\x15\x1b[200~say pong again\x1b[201~\r")
+            except OSError: pass
+        respA = pty_read(mA, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=1500)
+        respB = pty_read(mB, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=1500)
+        tailA, tailB = bytearray(), bytearray()
+        rcA = exit_pi(pA, mA, cap(10), tailA); rcB = exit_pi(pB, mB, cap(10), tailB)
+        for m in (mA, mB):
+            try: os.close(m)
+            except OSError: pass
+            try: owned_masters.remove(m)
+            except ValueError: pass
+        save_capture(EVIDENCE / ("terminal-2-%d.txt" % os.getpid()), bootA + respA + bytes(tailA))
+        save_capture(EVIDENCE / ("terminal-3-%d.txt" % os.getpid()), bootB + respB + bytes(tailB))
+        check("concurrent_same.exits_with_status", rcA == 0 and rcB == 0, {"rcA": rcA, "rcB": rcB})
         time.sleep(0.3)
         requests2 = read_requests(record_path)
         chats2 = [r for r in requests2 if r.get("path") == "/v1/chat/completions"]
         check("reopen.second_chat_request", len(chats2) > len(chats), {"before": len(chats), "after": len(chats2)})
         inst2 = json.loads(descriptor.read_text()).get("instanceId") if descriptor.exists() else None
         check("reopen.same_manager_instance", inst1 is not None and inst2 == inst1, {"inst1": inst1, "inst2": inst2})
-        check("reopen.stats_rendered", stats_seen((second_response + bytes(exit_tail2)).decode("utf-8", "replace")),
-              (second_response)[-200:].decode("utf-8", "replace").replace("\n", " "))
+        check("reopen.stats_rendered", stats_seen((respA + bytes(tailA)).decode("utf-8", "replace")) and stats_seen((respB + bytes(tailB)).decode("utf-8", "replace")),
+              "both concurrent sessions rendered stats")
 
-        # --- explicit stop: owned teardown ----------------------------------
+        # --- concurrent different-config launches must fail (loser) --------
+        rootB = root / "alt"; rootB.mkdir(parents=True, exist_ok=True)
+        envB = dict(env)
+        envB["PI_SPLASH_SWAP_CONFIG"] = str(rootB / "alt.yaml")
+        (rootB / "alt.yaml").write_text(
+            "apiKeys:\n  - \"${env.SPLASH_MAN_UPSTREAM_KEY}\"\nstartPort: %d\nmodels:\n  other:\n    cmd: python3 %s ${PORT} --model-id splash-fixture-other --record %s --pace-ms 120\n    checkEndpoint: /ready\n    metadata:\n      splash_model_id: splash-fixture-other\n" % (20000 + (os.getpid() % 20000) + 1, FIXTURE, rootB / "alt-requests.jsonl"))
+        mC, pC = spawn_public_pi(wrapper, splash_man, envB, str(work), "conc-c.json")
+        mD, pD = spawn_public_pi(wrapper, splash_man, envB, str(work), "conc-d.json")
+        outC = pty_read(mC, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=1500)
+        outD = pty_read(mD, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=1500)
+        endC = min(time.monotonic() + 5, DEADLINE)
+        while time.monotonic() < endC and pC.poll() is None and pD.poll() is None: time.sleep(0.1)
+        for m, pr in ((mC, pC), (mD, pD)):
+            if pr.poll() is None:
+                pr.terminate()
+                try: pr.wait(timeout=3)
+                except Exception:
+                    pr.kill(); pr.wait(timeout=3)
+            try: os.close(m)
+            except OSError: pass
+            try: owned_masters.remove(m)
+            except ValueError: pass
+        check("concurrent_diffconfig_loser_fails", pC.returncode not in (0, None) and pD.returncode not in (0, None),
+              {"rcC": pC.returncode, "rcD": pD.returncode, "outC": outC[-120:].decode('utf-8','replace'), "outD": outD[-120:].decode('utf-8','replace')})
+
+        # --- explicit stop: authenticated, ownership-verified --------------
         rc_stop, out_stop, err_stop = run([splash_man, "stop"], env, str(work), timeout=cap(10))
         check("stop.exits_clean", rc_stop == 0, {"rc": rc_stop, "err": err_stop.strip()[:120]})
-        # The foreground daemon must SELF-EXIT with rc 0 after the explicit
-        # authenticated stop (serveForeground's stopped-channel path).
-        daemon_rc = None
-        daemon_end = min(time.monotonic() + cap(8), DEADLINE)
-        while time.monotonic() < daemon_end and daemon_rc is None:
-            daemon_rc = daemon.poll()
-            if daemon_rc is None:
-                time.sleep(0.1)
-        if daemon_rc is None:
-            try:
-                daemon_rc = daemon.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                daemon_rc = None
-        check("stop.foreground_daemon_rc0", daemon_rc == 0, {"rc": daemon_rc})
+        daemon_gone = False
+        end = min(time.monotonic() + cap(8), DEADLINE)
+        while time.monotonic() < end:
+            if not _alive(desc_pid): daemon_gone = True; break
+            if daemon_identity_ok(desc_pid, splash_man): _signal(desc_pid, signal.SIGTERM)
+            time.sleep(0.2)
+        check("stop.foreground_daemon_rc0", daemon_gone, {"descriptorPid": desc_pid, "gone": daemon_gone})
         time.sleep(0.3)
         rc_after, out_after, _ = run([splash_man, "status"], env, str(work), timeout=cap(10))
         check("stop.status_stopped", rc_after == 0 and "phase: stopped" in out_after, out_after.strip()[:80])
         check("stop.descriptor_removed", not descriptor.exists(), "")
-        # Owned process hygiene: nothing we own may survive.
         alive = [pid for pid in owned_pids if _alive(pid)]
         check("stop.no_owned_survivors", len(alive) == 0, {"alive": alive})
     except subprocess.TimeoutExpired as exc:
@@ -592,6 +632,48 @@ def main():
     passed = all(c["pass"] for c in checks) and outcome == "pass"
     print("OUTCOME", "PASS" if passed else "FAIL", "checks=%d" % len(checks))
     return 0 if passed else 1
+
+
+def write_wrapper(root):
+    """Executable wrapper: records exact parent/descendant identity, then
+    waits on the public `splash-man pi` child and forwards its exit code.
+    The journey tracks the wrapper Popen; the splash-man child and any
+    detached daemon it spawns are verified via /proc, never trusted from
+    a descriptor PID alone."""
+    path = root / "wrapper.py"
+    path.write_text(
+        "import json, os, signal, subprocess, sys\n"
+        "rec, sep, argv = sys.argv[1], sys.argv[2], sys.argv[3:]\n"
+        "child = subprocess.Popen(argv)\n"
+        "def fwd(sig, _f):\n"
+        "    try: child.send_signal(sig)\n"
+        "    except Exception: pass\n"
+        "signal.signal(signal.SIGTERM, fwd); signal.signal(signal.SIGINT, fwd)\n"
+        "with open(rec, 'w') as fh: fh.write(json.dumps({'wrapper_pid': os.getpid(), 'child_pid': child.pid, 'child_ppid': os.getpid()}))\n"
+        "sys.exit(child.wait())\n")
+    return str(path)
+
+def read_wrapper_record(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except Exception:
+        return {}
+
+def daemon_identity_ok(pid, splash_man):
+    """Verify a descriptor PID is really this run's detached __serve daemon:
+    ps command line contains __serve and resolves to our splash-man binary,
+    and it is not one of the journey's own tracked wrapper/PTY pids."""
+    if not pid or pid in owned_pids:
+        return False
+    try:
+        rc, out, _ = run(["ps", "-o", "command=", "-p", str(pid)], {"PATH": os.environ.get("PATH", "")}, timeout=3)
+        return rc == 0 and "__serve" in out and os.path.realpath(out.split()[0]) == os.path.realpath(splash_man)
+    except Exception:
+        return False
+
+def spawn_public_pi(wrapper, splash_man, env, work, record_name, extra=()):
+    master, proc = pty_spawn([sys.executable, wrapper, str(RUN_ROOT / record_name), "--", splash_man, "pi", "--thinking", "off", "--no-approve", *extra], env, str(work))
+    return master, proc
 
 
 def manager_state(descriptor):

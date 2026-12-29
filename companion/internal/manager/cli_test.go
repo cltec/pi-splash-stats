@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -85,6 +87,77 @@ func cliFixture(t *testing.T, recordedConfig string) string {
 		}
 	}
 	return home
+}
+
+func TestCLIManagerRequestsMatchHelloBeforeCredentials(t *testing.T) {
+	for _, tc := range []struct{ mode, path string }{
+		{"matching", "/manager/v1/state"},
+		{"foreign", "/manager/v1/state"},
+		{"disconnect", "/manager/v1/state"},
+		{"redirect", "/manager/v1/state"},
+		{"foreign", "/manager/v1/ensure_ready"},
+	} {
+		t.Run(tc.mode+tc.path, func(t *testing.T) {
+			var hellos, credentialed, redirected atomic.Int32
+			trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				redirected.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+			}))
+			defer trap.Close()
+			// Poison the ambient transport even for localhost (which Go's normal
+			// environment-proxy policy happens to exempt).
+			ambient := http.DefaultTransport
+			proxyURL, err := url.Parse(trap.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+			http.DefaultTransport = proxy
+			t.Cleanup(func() { http.DefaultTransport = ambient; proxy.CloseIdleConnections() })
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/manager/v1/hello" {
+					if r.Header.Get("Authorization") != "" {
+						t.Error("hello received credentials")
+					}
+					hellos.Add(1)
+					instance := "expected"
+					if tc.mode == "foreign" {
+						instance = "foreign"
+					}
+					if tc.mode == "disconnect" {
+						w.Header().Set("Connection", "close")
+					}
+					_, _ = fmt.Fprintf(w, `{"schema":1,"instanceId":%q}`, instance)
+					return
+				}
+				if r.URL.Path != tc.path || hellos.Load() != 1 || r.Header.Get("Authorization") != "Bearer fixture-token" {
+					t.Error("request did not match the unauthenticated hello first")
+				}
+				credentialed.Add(1)
+				if tc.mode == "redirect" {
+					http.Redirect(w, r, trap.URL, http.StatusTemporaryRedirect)
+					return
+				}
+				_, _ = io.WriteString(w, `{"schema":1}`)
+			}))
+			defer srv.Close()
+			d := &managerHandle{Origin: strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), Token: "fixture-token", InstanceID: "expected"}
+			t.Setenv("HTTP_PROXY", trap.URL)
+			t.Setenv("NO_PROXY", "")
+			if tc.path == "/manager/v1/state" {
+				_, err = fetchState(d)
+			} else {
+				err = ensureModelReady(d, "planner")
+			}
+			var wantCredentialed int32
+			if tc.mode == "matching" || tc.mode == "redirect" {
+				wantCredentialed = 1
+			}
+			if (err == nil) != (tc.mode == "matching") || hellos.Load() != 1 || credentialed.Load() != wantCredentialed || redirected.Load() != 0 {
+				t.Fatalf("err=%v, hello=%d, credentialed=%d, trap=%d", err, hellos.Load(), credentialed.Load(), redirected.Load())
+			}
+		})
+	}
 }
 
 // TestCLIStartReuseEnforcesConfigMatch proves the start reuse path honors the

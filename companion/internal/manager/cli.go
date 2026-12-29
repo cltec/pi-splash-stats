@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -127,13 +129,7 @@ func cliStop() int {
 		fmt.Println("phase: stopped")
 		return 0
 	}
-	req, err := http.NewRequest("POST", d.Origin+"/manager/v1/stop", nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "splash-man: %v\n", err)
-		return 1
-	}
-	req.Header.Set("Authorization", "Bearer "+d.Token)
-	resp, err := noRedirectClient().Do(req)
+	resp, err := d.request(http.MethodPost, "/manager/v1/stop", nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "splash-man: cannot reach manager at %s: %v\n", d.Origin, err)
 		return 1
@@ -420,12 +416,7 @@ func discoverLiveManager() *managerHandle {
 }
 
 func fetchState(d *managerHandle) (StateResponse, error) {
-	req, err := http.NewRequest("GET", d.Origin+"/manager/v1/state", nil)
-	if err != nil {
-		return StateResponse{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+d.Token)
-	resp, err := noRedirectClient().Do(req)
+	resp, err := d.request(http.MethodGet, "/manager/v1/state", nil)
 	if err != nil {
 		return StateResponse{}, err
 	}
@@ -443,14 +434,8 @@ func fetchState(d *managerHandle) (StateResponse, error) {
 // ensureModelReady asks the manager to warm+verify one model (internal
 // authenticated endpoint; the protocol's public surface is unchanged).
 func ensureModelReady(d *managerHandle, modelID string) error {
-	body := []byte(`{"modelId":` + jsonQuote(modelID) + `}`)
-	req, err := http.NewRequest("POST", d.Origin+"/manager/v1/ensure_ready", strings.NewReader(string(body)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+d.Token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := noRedirectClient().Do(req)
+	body := strings.NewReader(`{"modelId":` + jsonQuote(modelID) + `}`)
+	resp, err := d.request(http.MethodPost, "/manager/v1/ensure_ready", body)
 	if err != nil {
 		return err
 	}
@@ -467,8 +452,32 @@ func jsonQuote(s string) string {
 	return string(b)
 }
 
-func noRedirectClient() *http.Client {
-	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}
+func (d *managerHandle) request(method, path string, body io.Reader) (*http.Response, error) {
+	// Never reconnect or retry a credentialed request on an unverified socket.
+	client := loopbackClient()
+	defer client.CloseIdleConnections()
+	transport := client.Transport.(*http.Transport)
+	dial := transport.DialContext
+	var dialed atomic.Bool
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !dialed.CompareAndSwap(false, true) {
+			return nil, errors.New("manager connection changed after hello")
+		}
+		return dial(ctx, network, addr)
+	}
+	if !probeHello(context.Background(), client, d.Origin, d.InstanceID) {
+		return nil, errors.New("manager hello did not match descriptor")
+	}
+	req, err := http.NewRequest(method, d.Origin+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Close = true
+	req.Header.Set("Authorization", "Bearer "+d.Token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return client.Do(req)
 }
 
 func shortID(s string) string {

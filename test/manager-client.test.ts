@@ -219,12 +219,12 @@ test("negative, timeout, abort, and oversized bodies all fail closed", async () 
 
 // --- provider registration metadata ------------------------------------------------
 
-test("provider registration preserves input/reasoning metadata and fingerprint header", () => {
+test("provider registration preserves capabilities without exposing the manager bearer", () => {
   const d = { schema: 1, instanceId: INSTANCE, origin: ORIGIN, modelId: "planner", verified: true, capabilities: CAPS };
-  const reg = providerRegistration(d, TOKEN);
+  const reg = providerRegistration(d);
   assert.ok(reg, "registration requires manager-proven capabilities");
   assert.equal(reg.baseUrl, ORIGIN + "/v1");
-  assert.equal(reg.apiKey, TOKEN);
+  assert.ok(reg.apiKey && !JSON.stringify(reg).includes(TOKEN));
   assert.equal(reg.api, "openai-completions");
   const model = reg.models[0];
   assert.equal(model.id, "planner");
@@ -233,14 +233,15 @@ test("provider registration preserves input/reasoning metadata and fingerprint h
   assert.equal(typeof model.reasoning, "boolean");
   // Verified capability metadata wins when the manager has proven it.
   // No capabilities => no registration (never static placeholders).
-  assert.equal(providerRegistration({ ...d, capabilities: undefined }, TOKEN), null);
-  const reg2 = providerRegistration({ ...d, capabilities: { contextWindow: 65536, maxTokens: 8192, input: ["text", "image"], reasoning: true, fingerprint: "fp-123" } }, TOKEN);
+  assert.equal(providerRegistration({ ...d, capabilities: undefined }), null);
+  assert.equal(providerRegistration({ ...d, verified: false }), null);
+  const reg2 = providerRegistration({ ...d, capabilities: { contextWindow: 65536, maxTokens: 8192, input: ["text", "image"], reasoning: true, fingerprint: "fp-123" } });
   const model2 = reg2.models[0];
   assert.equal(model2.contextWindow, 65536);
   assert.equal(model2.maxTokens, 8192);
   assert.deepEqual(model2.input, ["text", "image"]);
   assert.equal(model2.reasoning, true);
-  assert.equal(model2.headers[FINGERPRINT_HEADER], "fp-123");
+  assert.equal(model2.headers?.[FINGERPRINT_HEADER], undefined, "only the wire guard sets the fingerprint");
 });
 
 // --- extension wiring: managed eligibility replaces discovery, no fallback ----------------
@@ -363,6 +364,58 @@ test("failed managed attestation never falls back to direct discovery", async ()
       assert.equal(ctx.uiCalls.length, 0, "no stats UI without attestation");
     } finally {
       globalThis.fetch = realFetch;
+    }
+  });
+});
+
+test("managed SDK fetch authenticates only the exact completion after a fresh credential-free hello", async () => {
+  const route = ORIGIN + "/v1/chat/completions";
+  const calls: Array<{ url: string; auth: string | null; fingerprint: string | null; redirect?: string }> = [];
+  let instanceId = INSTANCE;
+  const original = globalThis.fetch;
+  const socketFetch: typeof fetch = async (input, init) => {
+    const headers = new Headers(init?.headers);
+    calls.push({ url: String(input), auth: headers.get("authorization"), fingerprint: headers.get(FINGERPRINT_HEADER), redirect: init?.redirect });
+    return String(input).endsWith("/hello") ? Response.json({ schema: 1, instanceId }) : new Response("unchanged");
+  };
+  await withEnv({ SPLASH_MAN_LAUNCH: launchEnvBody(), SPLASH_MAN_TOKEN: TOKEN, HTTP_PROXY: undefined, http_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined }, async () => {
+    globalThis.fetch = socketFetch;
+    try {
+      const pi = makePi();
+      extension(pi.api);
+      // Headless initialization has no summary observer or chat statistics hooks.
+      const ctx = managedCtx("json");
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      const sdkFetch = globalThis.fetch;
+      const sdkInit = { method: "POST", headers: { authorization: `Bearer ${pi.providers[0].config.apiKey}` }, body: JSON.stringify({ model: MODEL_ID }) };
+      assert.equal(await (await sdkFetch(new URL(route), sdkInit)).text(), "unchanged");
+      assert.deepEqual(calls.splice(0), [
+        { url: ORIGIN + "/manager/v1/hello", auth: null, fingerprint: null, redirect: "error" },
+        { url: route, auth: `Bearer ${TOKEN}`, fingerprint: "fp-abc", redirect: "error" },
+      ]);
+      for (const bad of [route + "?q=1", route + "#", ORIGIN + "/other/chat/completions", "http://127.0.0.1:9444/v1/chat/completions"]) {
+        await assert.rejects(() => sdkFetch(bad, sdkInit));
+      }
+      await assert.rejects(() => sdkFetch(new Request(route, sdkInit)));
+      assert.deepEqual(calls, [], "out-of-scope sentinel requests must never reach the network");
+      const ordinary = { method: "POST", headers: { authorization: "Bearer ordinary" } };
+      await sdkFetch("http://127.0.0.1:9444/v1/chat/completions", ordinary);
+      assert.deepEqual(calls.splice(0), [{ url: "http://127.0.0.1:9444/v1/chat/completions", auth: "Bearer ordinary", fingerprint: null, redirect: undefined }]);
+      // Pi 1.6.0's default HTTP dispatcher honors HTTP_PROXY; never give a
+      // proxy the chance to impersonate the loopback manager or read the bearer.
+      await withEnv({ HTTP_PROXY: "http://127.0.0.1:8080" }, async () => {
+        await assert.rejects(() => sdkFetch(route, sdkInit));
+        assert.deepEqual(calls, [], "no hello or bearer may be sent through a configured proxy");
+      });
+      instanceId = "replacement";
+      await assert.rejects(() => sdkFetch(route, sdkInit));
+      assert.deepEqual(calls.splice(0), [{ url: ORIGIN + "/manager/v1/hello", auth: null, fingerprint: null, redirect: "error" }]);
+      await pi.emit("session_shutdown", { reason: "quit" }, ctx);
+      assert.equal(globalThis.fetch, socketFetch);
+      await assert.rejects(() => sdkFetch(route, sdkInit));
+      assert.deepEqual(calls, [], "retained SDK references cannot authenticate after disposal");
+    } finally {
+      globalThis.fetch = original;
     }
   });
 });

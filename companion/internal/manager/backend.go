@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,10 +50,12 @@ type RunningEntry struct {
 // upstream (never inferred from names): context window, input modalities, and
 // reasoning support, plus the manager-computed fingerprint binding them.
 type Capabilities struct {
-	ContextWindow int      `json:"contextWindow"`
-	Input         []string `json:"input"`
-	Reasoning     bool     `json:"reasoning"`
-	Fingerprint   string   `json:"fingerprint"`
+	ContextWindow                  int
+	Input                          []string
+	Reasoning                      bool
+	ThinkingLevelMap               map[string]string
+	SupportsMidConvoSystemMessages bool
+	Fingerprint                    string
 }
 
 // VerifiedModel is the identity proof for a ready managed model: exact Splash
@@ -67,11 +70,92 @@ type VerifiedModel struct {
 	Capabilities   *Capabilities  // nil until the upstream reports them
 }
 
-// CapabilityFingerprint binds the verified capability fields into a stable
-// hex digest shared by the manager and the extension (X-Splash-Man-Model-Fingerprint).
-func CapabilityFingerprint(splashID string, contextWindow int, input []string, reasoning bool, maxTokens int) string {
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%t|%d", splashID, contextWindow, strings.Join(input, ","), reasoning, maxTokens)))
-	return hex.EncodeToString(h[:])
+// splashReasoning is the object reported by Splash 1.9.2, including explicit
+// nulls for thinks and default when reasoning is unavailable.
+type splashReasoning struct {
+	Thinks  json.RawMessage `json:"thinks"`
+	Efforts []string        `json:"efforts"`
+	Default json.RawMessage `json:"default"`
+}
+
+func verifiedCapabilitiesForSplash(id string, contextWindow int, modalities []string, r *splashReasoning, status map[string]any) (*Capabilities, error) {
+	if contextWindow <= 0 || !slices.Contains(modalities, "text") {
+		return nil, errors.New("Splash did not report a usable context limit and text input")
+	}
+	modalities = slices.Clone(modalities)
+	slices.Sort(modalities)
+	for i, m := range modalities {
+		if (m != "text" && m != "image" && m != "pdf" && m != "video") || (i > 0 && modalities[i-1] == m) {
+			return nil, errors.New("Splash reported invalid input modalities")
+		}
+	}
+	if r == nil || r.Efforts == nil || len(r.Default) == 0 {
+		return nil, errors.New("Splash did not report complete reasoning metadata")
+	}
+	var thinks *bool
+	var defaultEffort *string
+	if json.Unmarshal(r.Thinks, &thinks) != nil || json.Unmarshal(r.Default, &defaultEffort) != nil ||
+		(thinks == nil && (len(r.Efforts) != 0 || defaultEffort != nil)) ||
+		(defaultEffort != nil && !slices.Contains(r.Efforts, *defaultEffort)) {
+		return nil, errors.New("Splash reported invalid reasoning metadata")
+	}
+	caps := &Capabilities{ContextWindow: contextWindow, Input: []string{"text"}, Reasoning: thinks != nil}
+	if slices.Contains(modalities, "image") {
+		caps.Input = append(caps.Input, "image") // Pi 1.6.0 supports only text/image.
+	}
+	if caps.Reasoning {
+		caps.ThinkingLevelMap = map[string]string{"off": "none"}
+		for _, effort := range r.Efforts {
+			switch effort {
+			case "minimal", "low", "medium", "high", "xhigh", "max":
+				caps.ThinkingLevelMap[effort] = effort
+			default:
+				return nil, errors.New("Splash reported an invalid reasoning effort")
+			}
+		}
+	}
+	template, _ := status["chat_template"].(map[string]any)
+	laterSystem, ok := laterSystemCompatibility(template["later_system"])
+	if !ok {
+		return nil, errors.New("Splash did not report usable chat-template compatibility")
+	}
+	caps.SupportsMidConvoSystemMessages = laterSystem
+	// Bind actual values, including the native modalities Pi cannot register.
+	efforts := slices.Clone(r.Efforts)
+	slices.Sort(efforts)
+	data, _ := json.Marshal([]any{id, contextWindow, modalities, thinks, efforts, defaultEffort, laterSystem, DefaultOutputCeiling})
+	h := sha256.Sum256(data)
+	caps.Fingerprint = hex.EncodeToString(h[:])
+	return caps, nil
+}
+
+func laterSystemCompatibility(v any) (supported bool, known bool) {
+	switch v := v.(type) {
+	case string:
+		switch v {
+		case "native", "patched":
+			return true, true
+		case "unsupported":
+			return false, true
+		}
+	case map[string]any:
+		if len(v) == 0 {
+			return false, false
+		}
+		supported = true
+		for _, value := range v {
+			if _, ok := value.(string); !ok {
+				return false, false
+			}
+			yes, known := laterSystemCompatibility(value)
+			if !known {
+				return false, false
+			}
+			supported = supported && yes
+		}
+		return supported, true
+	}
+	return false, false
 }
 
 // Backend owns one llama-swap process launched from a manager-rendered private
@@ -413,9 +497,9 @@ func (b *Backend) getAnon(ctx context.Context, url string) (int, []byte, error) 
 const maxErrorBody = 64 * 1024
 
 func readCapped(r io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit))
-	if len(data) == 0 && err == nil {
-		return nil, nil
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("response body exceeds size limit")
 	}
 	return data, err
 }
@@ -474,6 +558,9 @@ func (b *Backend) Running(ctx context.Context) ([]RunningEntry, error) {
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("malformed /running response: %w", err)
+	}
+	if doc.Running == nil {
+		return nil, errors.New("malformed /running response: missing running array")
 	}
 	out := make([]RunningEntry, 0, len(doc.Running))
 	for _, r := range doc.Running {
@@ -540,6 +627,9 @@ func (b *Backend) NativeDrainState(ctx context.Context) (idle bool, known bool) 
 		if _, err := dec.Token(); err != io.EOF {
 			return false, false
 		}
+		if !freshSplashStatus(status) {
+			return false, false
+		}
 		count, ok := status["active_requests"].(json.Number)
 		if !ok {
 			return false, false
@@ -553,6 +643,12 @@ func (b *Backend) NativeDrainState(ctx context.Context) (idle bool, known bool) 
 		}
 	}
 	return true, true
+}
+
+func freshSplashStatus(status map[string]any) bool {
+	transport, _ := status["transport"].(map[string]any)
+	stale, known := transport["status_stale"].(bool)
+	return known && !stale
 }
 
 // VerifyReadyModel confirms the exact ready identity of canonicalID against
@@ -586,13 +682,18 @@ func (b *Backend) VerifyReadyModel(ctx context.Context, canonicalID, expectedSpl
 	}
 	base := strings.TrimRight(proxy, "/")
 	// Passive readiness: direct loopback, no credentials, no redirects.
-	if code, _, err := b.getAnon(ctx, base+"/ready"); err != nil {
+	code, data, err := b.getAnon(ctx, base+"/ready")
+	if err != nil {
 		return vm, fmt.Errorf("upstream %s /ready observation failed: %w", canonicalID, err)
-	} else if code != 200 {
-		return vm, fmt.Errorf("upstream %s /ready returned %d", canonicalID, code)
+	}
+	var ready struct {
+		Status string `json:"status"`
+	}
+	if code != 200 || json.Unmarshal(data, &ready) != nil || ready.Status != "ready" {
+		return vm, fmt.Errorf("upstream %s did not report ready", canonicalID)
 	}
 	// Passive native status: exact Splash model identity + work count.
-	code, data, err := b.getAnon(ctx, base+"/status")
+	code, data, err = b.getAnon(ctx, base+"/status")
 	if err != nil {
 		return vm, fmt.Errorf("upstream %s /status observation failed: %w", canonicalID, err)
 	}
@@ -602,6 +703,9 @@ func (b *Backend) VerifyReadyModel(ctx context.Context, canonicalID, expectedSpl
 	var status map[string]any
 	if err := json.Unmarshal(data, &status); err != nil {
 		return vm, fmt.Errorf("upstream %s /status is not JSON: %w", canonicalID, err)
+	}
+	if !freshSplashStatus(status) {
+		return vm, fmt.Errorf("upstream %s /status freshness is not confirmed", canonicalID)
 	}
 	vm.Status = status
 	observedID := splashStatusModelID(status)
@@ -627,11 +731,11 @@ func (b *Backend) VerifyReadyModel(ctx context.Context, canonicalID, expectedSpl
 	}
 	var catalog struct {
 		Data []struct {
-			ID            string   `json:"id"`
-			OwnedBy       string   `json:"owned_by"`
-			ContextLength *int     `json:"context_length"`
-			Modalities    []string `json:"modalities"`
-			Reasoning     *bool    `json:"reasoning"`
+			ID            string           `json:"id"`
+			OwnedBy       string           `json:"owned_by"`
+			ContextLength int              `json:"context_length"`
+			Modalities    []string         `json:"input_modalities"`
+			Reasoning     *splashReasoning `json:"reasoning"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &catalog); err != nil {
@@ -644,16 +748,14 @@ func (b *Backend) VerifyReadyModel(ctx context.Context, canonicalID, expectedSpl
 			if m.OwnedBy != "splash" {
 				return vm, fmt.Errorf("upstream %s advertises %q with owner %q, want splash", canonicalID, m.ID, m.OwnedBy)
 			}
-			if m.ContextLength != nil && len(m.Modalities) > 0 && m.Reasoning != nil {
-				input := m.Modalities
-				maxTokens := DefaultOutputCeiling
-				vm.Capabilities = &Capabilities{
-					ContextWindow: *m.ContextLength,
-					Input:         append([]string{}, input...),
-					Reasoning:     *m.Reasoning,
-					Fingerprint:   CapabilityFingerprint(expectedSplashID, *m.ContextLength, input, *m.Reasoning, maxTokens),
-				}
+			if found {
+				return vm, fmt.Errorf("upstream %s advertised a duplicate model %q", canonicalID, m.ID)
 			}
+			caps, err := verifiedCapabilitiesForSplash(m.ID, m.ContextLength, m.Modalities, m.Reasoning, status)
+			if err != nil {
+				return vm, fmt.Errorf("upstream %s: %w", canonicalID, err)
+			}
+			vm.Capabilities = caps
 			found = true
 		}
 	}

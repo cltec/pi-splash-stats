@@ -171,6 +171,7 @@ type fakeBackend struct {
 	status        map[string]any
 	catalog       map[string]any
 	chatBody      string
+	readyStatus   string
 	statusDelay   time.Duration
 	statusTrailer string
 }
@@ -181,18 +182,15 @@ type fakeRequest struct {
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
-	fb := &fakeBackend{t: t, token: "upstream-token-1",
+	fb := &fakeBackend{t: t, token: "upstream-token-1", readyStatus: "ready",
 		chatBody: "data: {\"prompt_progress\": {\"loaded\": 1, \"total\": 2}}\n\n" +
 			"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" +
 			"data: [DONE]\n\n"}
 	fb.running = []map[string]any{{"model": "planner", "state": "ready", "proxy": ""}}
-	fb.status = map[string]any{"model": "real-planner", "active_requests": float64(0)}
-	fb.catalog = map[string]any{"data": []any{
-		// Full capability metadata, like the real Splash catalog: the manager
-		// binds these into the verified fingerprint the inference gate requires.
-		map[string]any{"id": "real-planner", "owned_by": "splash",
-			"context_length": float64(65536), "modalities": []any{"text"},
-			"reasoning": false}}}
+	fb.status = map[string]any{"model": "real-planner", "active_requests": float64(0),
+		"transport":     map[string]any{"status_stale": false},
+		"chat_template": map[string]any{"later_system": "unsupported"}}
+	fb.catalog = map[string]any{"data": []any{fakeSplashModel()}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		fb.mu.Lock()
@@ -202,6 +200,8 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		path := r.URL.Path
 		switch {
 		case path == "/running":
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
 			writeJSON(w, http.StatusOK, map[string]any{"running": fb.running})
 		case path == "/upstream/planner/ready":
 			writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
@@ -223,7 +223,9 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		fb.mu.Unlock()
 		switch r.URL.Path {
 		case "/ready":
-			writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"status": fb.readyStatus})
 		case "/status":
 			// Marshal under the fixture lock: tests mutate the status map
 			// concurrently (work-appears-after-admission scenarios).
@@ -242,6 +244,8 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 				_, _ = io.WriteString(w, trailer)
 			}
 		case "/v1/models":
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
 			writeJSON(w, http.StatusOK, fb.catalog)
 		default:
 			http.NotFound(w, r)
@@ -250,6 +254,14 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 	fb.upstream = httptest.NewServer(upstreamMux)
 	t.Cleanup(fb.upstream.Close)
 	return fb
+}
+
+func fakeSplashModel() map[string]any {
+	return map[string]any{
+		"id": "real-planner", "owned_by": "splash", "context_length": 65536,
+		"input_modalities": []string{"text"},
+		"reasoning":        map[string]any{"thinks": nil, "efforts": []string{}, "default": nil},
+	}
 }
 
 func (fb *fakeBackend) authedCount(path string) int {
@@ -458,6 +470,38 @@ func TestVerifyReadyModelRequiresExactIdentity(t *testing.T) {
 	}
 }
 
+func TestVerifyReadyModelRequiresSplash192Capabilities(t *testing.T) {
+	fb := newFakeBackend(t)
+	b := &Backend{origin: fb.server.URL, token: fb.token, client: loopbackClient()}
+	for _, tc := range []struct {
+		name, field string
+		value       any
+	}{
+		{"missing context", "context_length", nil}, {"zero context", "context_length", 0},
+		{"missing input", "input_modalities", nil}, {"empty input", "input_modalities", []string{}},
+		{"no text", "input_modalities", []string{"image"}},
+		{"null input entry", "input_modalities", []any{"text", nil}},
+		{"missing reasoning", "reasoning", nil}, {"legacy bool reasoning", "reasoning", false},
+		{"incomplete reasoning", "reasoning", map[string]any{"efforts": []string{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := fakeSplashModel()
+			if tc.value == nil {
+				delete(model, tc.field)
+			} else {
+				model[tc.field] = tc.value
+			}
+			fb.mu.Lock()
+			fb.running[0]["proxy"] = fb.upstream.URL
+			fb.catalog["data"] = []any{model}
+			fb.mu.Unlock()
+			if _, err := b.VerifyReadyModel(context.Background(), "planner", "real-planner"); err == nil {
+				t.Fatal("accepted unusable Splash capabilities")
+			}
+		})
+	}
+}
+
 func (fb *fakeBackend) allPaths() []string {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
@@ -466,6 +510,61 @@ func (fb *fakeBackend) allPaths() []string {
 		out = append(out, r.path)
 	}
 	return out
+}
+
+func TestReadCappedRejectsOversize(t *testing.T) {
+	for _, body := range []string{"abcd", "abcde"} {
+		got, err := readCapped(strings.NewReader(body), 4)
+		if len(body) == 4 && (err != nil || string(got) != body) {
+			t.Fatalf("exact-limit body rejected: %q, %v", got, err)
+		}
+		if len(body) > 4 && err == nil {
+			t.Fatalf("oversize body accepted as %q", got)
+		}
+	}
+}
+
+func TestNativeDrainRequiresCompleteRunningArray(t *testing.T) {
+	const idle = `{"running":[]}`
+	for _, tc := range []struct{ name, body string }{
+		{"missing", `{}`}, {"null", `{"running":null}`},
+		{"object", `{"running":{}}`},
+		{"oversize", idle + strings.Repeat(" ", maxErrorBody-len(idle)) + "!"},
+		{"empty array", idle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			b := &Backend{origin: srv.URL, client: loopbackClient()}
+			want := tc.name == "empty array"
+			if idle, known := b.NativeDrainState(context.Background()); idle != want || known != want {
+				t.Fatalf("drain observation = (%t, %t), want (%t, %t)", idle, known, want, want)
+			}
+		})
+	}
+}
+
+func TestNativeDrainRequiresFreshStatus(t *testing.T) {
+	fb := newFakeBackend(t)
+	b := &Backend{origin: fb.server.URL, token: fb.token, client: loopbackClient()}
+	for _, tc := range []struct{ name, transport string }{
+		{"stale", `{"status_stale":true}`}, {"missing flag", `{}`},
+		{"null flag", `{"status_stale":null}`}, {"quoted flag", `{"status_stale":"false"}`},
+		{"fresh", `{"status_stale":false}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb.mu.Lock()
+			fb.running[0]["proxy"] = fb.upstream.URL
+			fb.status["transport"] = json.RawMessage(tc.transport)
+			fb.mu.Unlock()
+			want := tc.name == "fresh"
+			if idle, known := b.NativeDrainState(context.Background()); idle != want || known != want {
+				t.Fatalf("drain observation = (%t, %t), want (%t, %t)", idle, known, want, want)
+			}
+		})
+	}
 }
 
 func TestWarmReadyUsesTaggedRouteAndAuth(t *testing.T) {

@@ -203,6 +203,85 @@ func validChatFingerprint(t *testing.T, s *Service, modelID string) string {
 	return ""
 }
 
+func TestServiceRevalidatesReadyModelWithoutWarming(t *testing.T) {
+	s := NewService(testCfgModels())
+	fb := attachFakeBackend(t, s)
+	s.backend = s.backendOverride
+	s.running = true
+	s.phase = PhaseReady
+	const warm = "/upstream/planner/ready"
+	var forwarded int
+	s.chatOverride = func(_ context.Context, _ []byte, w io.Writer) error {
+		forwarded++
+		_, err := io.WriteString(w, "data: [DONE]\n\n")
+		return err
+	}
+	h := s.handler()
+	post := func(path, body, fingerprint string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+s.Token())
+		r.Header.Set("X-Splash-Man-Model-Fingerprint", fingerprint)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	ensure := func(id string) *httptest.ResponseRecorder {
+		return post("/manager/v1/ensure_ready", `{"modelId":`+jsonQuote(id)+`}`, "")
+	}
+	chat := func(id, fp string) *httptest.ResponseRecorder {
+		return post("/v1/chat/completions", `{"model":`+jsonQuote(id)+`}`, fp)
+	}
+	if w := ensure("planner"); w.Code != http.StatusOK {
+		t.Fatalf("initial warm = %d %s", w.Code, w.Body)
+	}
+	v := s.StateSnapshot().Models[0].Verified
+	if v == nil || v.ContextWindow != 65536 || v.Fingerprint == "" {
+		t.Fatalf("initial verification did not publish actual capabilities: %+v", v)
+	}
+	if w := ensure(""); w.Code != http.StatusOK || fb.authedCount(warm) != 1 {
+		t.Fatalf("default reuse = %d, tagged warms = %d", w.Code, fb.authedCount(warm))
+	}
+	if w := chat("planner", v.Fingerprint); w.Code != http.StatusOK || forwarded != 1 {
+		t.Fatalf("verified chat = %d, forwarded = %d", w.Code, forwarded)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(map[string]any)
+	}{
+		{"not running", func(_ map[string]any) { fb.running[0]["state"] = "stopping" }},
+		{"not ready", func(_ map[string]any) { fb.readyStatus = "unavailable" }},
+		{"wrong identity", func(_ map[string]any) { fb.status["model"] = "wrong" }},
+		{"wrong owner", func(model map[string]any) { model["owned_by"] = "foreign" }},
+		{"changed context", func(model map[string]any) { model["context_length"] = 32768 }},
+		{"changed template", func(_ map[string]any) { fb.status["chat_template"] = map[string]any{"later_system": "patched"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb.mu.Lock()
+			model := fakeSplashModel()
+			fb.running[0]["state"] = "ready"
+			fb.readyStatus = "ready"
+			fb.status["model"] = "real-planner"
+			fb.status["chat_template"] = map[string]any{"later_system": "unsupported"}
+			tc.change(model)
+			fb.catalog["data"] = []any{model}
+			fb.mu.Unlock()
+			if w := ensure("planner"); w.Code != http.StatusServiceUnavailable {
+				t.Errorf("reuse = %d %s", w.Code, w.Body)
+			}
+			if w := chat("planner", v.Fingerprint); w.Code != http.StatusServiceUnavailable {
+				t.Errorf("chat = %d %s", w.Code, w.Body)
+			}
+			if w := ensure("implementer"); w.Code == http.StatusOK || fb.authedCount("/upstream/implementer/ready") != 0 {
+				t.Error("failed verification allowed an implicit switch")
+			}
+			if warms := fb.authedCount(warm); warms != 1 || forwarded != 1 {
+				t.Errorf("revalidation performed work: tagged warms=%d, forwarded=%d", warms, forwarded)
+			}
+		})
+	}
+}
+
 // TestServiceChatRejectsMissingOrMismatchedFingerprintHeader proves the
 // managed fingerprint gate: a request without the header, or with one that does
 // not match the manager-proven capability fingerprint, is rejected before any
@@ -708,7 +787,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        self._json('{"data":[]}')
+        if self.path == "/running":
+            self._json('{"running":[]}')
+        else:
+            self._json('{"data":[]}')
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", "0")))

@@ -61,17 +61,23 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
         ? { origin: launch.origin, instanceId: launch.instanceId, token: readManagerToken(), fingerprint: launch.capabilities?.fingerprint }
         : {})
     : null;
+  let disposeInferenceGuard: (() => void) | null = null;
+  const installInferenceGuard = (): void => {
+    if (launch && managed && !disposeInferenceGuard) {
+      disposeInferenceGuard = managed.installInferenceGuard(globalThis, launch.modelId);
+    }
+  };
   if (launch) {
     // Provider registration happens before Pi resolves its model defaults.
-    // A registration failure must never break Pi; requests then stay unenriched.
     try {
-      const registration = providerRegistration(launch, readManagerToken());
+      const registration = providerRegistration(launch);
       const register = (pi as unknown as { registerProvider?: (...args: unknown[]) => void }).registerProvider;
       if (registration && typeof register === "function") {
         register.call(pi, "splash-manager", registration);
+        installInferenceGuard();
       }
     } catch {
-      // Silent by design: statistics are transient UI content, never a crash.
+      // Neither registration nor a missing guard can expose the real key to Pi.
     }
   }
   const state = {
@@ -311,6 +317,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   };
 
   pi.on("session_start", (_event, ctx) => {
+    installInferenceGuard();
     if (!isTui(ctx)) return;
     // Session replacement/reload discards all results (SPEC 5.3/9).
     state.runtimeGeneration += 1;
@@ -459,11 +466,7 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   pi.on("turn_end", (_event, ctx) => safetyNetCleanup(ctx));
   pi.on("agent_settled", (_event, ctx) => safetyNetCleanup(ctx));
 
-  pi.on("session_shutdown", (_event, ctx) => {
-    if (!isTui(ctx)) {
-      state.discovery.dispose();
-      return;
-    }
+  pi.on("session_shutdown", () => {
     state.disposed = true;
     state.activeRequest = null;
     state.armedRequest = null;
@@ -475,6 +478,8 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
       state.observer();
       state.observer = null;
     }
+    disposeInferenceGuard?.();
+    disposeInferenceGuard = null;
     state.ui?.dispose();
     state.ui = null;
     state.discovery.dispose();

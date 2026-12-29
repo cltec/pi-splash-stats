@@ -12,6 +12,7 @@ import { normalizeEndpoint } from "./identity.ts";
 
 /** Header carrying the verified model fingerprint on managed requests. */
 export const FINGERPRINT_HEADER = "X-Splash-Man-Model-Fingerprint";
+const MANAGED_API_KEY = "pi-splash-manager-transport-only";
 
 /** Response body bound (matches the discovery bound). */
 export const MAX_MANAGER_RESPONSE_BYTES = 1024 * 1024;
@@ -94,6 +95,16 @@ export function isLoopbackManagerOrigin(origin: string): boolean {
   return Number.isInteger(port) && port > 0 && port <= 65535;
 }
 
+function proxyWouldRouteLoopback(env: NodeJS.ProcessEnv): boolean {
+  const proxy = env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy;
+  if (!proxy) return false;
+  const bypass = env.NO_PROXY ?? env.no_proxy ?? "";
+  return !bypass.split(",").some((entry) => {
+    const e = entry.trim().toLowerCase();
+    return e === "*" || e === "127.0.0.1" || e === "::1" || e === "[::1]";
+  });
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -137,7 +148,7 @@ export function readLaunchEnv(env: NodeJS.ProcessEnv = process.env): LaunchDescr
   return {
     schema: 1,
     instanceId,
-    origin: origin.replace(/\/+$/, ""),
+    origin: new URL(origin).origin,
     modelId,
     verified: parsed.verified === true,
     capabilities,
@@ -233,9 +244,8 @@ export class ManagerClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.deadlineMs);
     try {
-      const hello = await this.getJson(this.origin + "/manager/v1/hello", null, controller.signal);
-      if (!isPlainObject(hello)) return false;
-      if (hello.schema !== 1 || hello.instanceId !== this.instanceId) return false;
+      if (!await this.matchesHello(this.fetchImpl, controller.signal)) return false;
+      controller.signal.throwIfAborted();
       const state = await this.getJson(this.origin + "/manager/v1/state", this.token, controller.signal);
       if (!isPlainObject(state)) return false;
       const models = state.models;
@@ -255,10 +265,58 @@ export class ManagerClient {
     }
   }
 
-  private async getJson(url: string, token: string | null, signal: AbortSignal): Promise<unknown> {
+  /** The optional stats observer wraps this guard, never the other way around. */
+  installInferenceGuard(target: { fetch: typeof fetch }, modelId: string): () => void {
+    const previous = target.fetch;
+    const lifetime = new AbortController();
+    const route = this.origin + "/v1/chat/completions";
+    const denied = () => new Error("Managed Splash request could not be authenticated");
+    const guard: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (headers.get("authorization") !== `Bearer ${MANAGED_API_KEY}`) return previous(input, init);
+      const url = input instanceof URL ? input.href : input;
+      if (lifetime.signal.aborted || !this.valid || !this.token || !this.expectedFingerprint ||
+          url !== route || init?.method !== "POST" || typeof init.body !== "string" ||
+          proxyWouldRouteLoopback(process.env)) throw denied();
+      let body: unknown;
+      try {
+        body = JSON.parse(init.body);
+      } catch {
+        throw denied();
+      }
+      if (!isPlainObject(body) || body.model !== modelId) throw denied();
+
+      const signal = AbortSignal.any([
+        lifetime.signal, AbortSignal.timeout(this.deadlineMs), ...(init.signal ? [init.signal] : []),
+      ]);
+      // Cached stats attestation cannot authorize a new connection to a reused port.
+      try {
+        signal.throwIfAborted();
+        if (!await this.matchesHello(previous as ManagerFetch, signal)) throw denied();
+        signal.throwIfAborted();
+      } catch {
+        throw denied();
+      }
+      headers.set("Authorization", "Bearer " + this.token);
+      headers.set(FINGERPRINT_HEADER, this.expectedFingerprint);
+      return previous(route, { ...init, headers, redirect: "error" });
+    };
+    target.fetch = guard;
+    return () => {
+      lifetime.abort();
+      if (target.fetch === guard) target.fetch = previous;
+    };
+  }
+
+  private async matchesHello(fetchImpl: ManagerFetch, signal: AbortSignal): Promise<boolean> {
+    const hello = await this.getJson(this.origin + "/manager/v1/hello", null, signal, fetchImpl);
+    return isPlainObject(hello) && hello.schema === 1 && hello.instanceId === this.instanceId;
+  }
+
+  private async getJson(url: string, token: string | null, signal: AbortSignal, fetchImpl = this.fetchImpl): Promise<unknown> {
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = "Bearer " + token;
-    const response = await this.fetchImpl(url, {
+    const response = await fetchImpl(url, {
       method: "GET",
       headers,
       redirect: "error",
@@ -308,23 +366,15 @@ export interface ProviderRegistration {
  * Build the Pi provider registration for the managed model. Capability fields
  * come from verified manager metadata when available; otherwise conservative
  * defaults preserve everything Pi needs (input modalities, reasoning flag,
- * context window, output ceiling). The fingerprint header rides on the
- * registered model so both chat and summary transports carry it once Pi
- * applies model headers.
+ * context window, output ceiling). Pi gets only a nonsecret API key marker;
+ * the managed fetch guard alone sets the bearer and fingerprint on the wire.
  */
-export function providerRegistration(
-  descriptor: LaunchDescriptor,
-  token: string,
-): ProviderRegistration | null {
+export function providerRegistration(descriptor: LaunchDescriptor): ProviderRegistration | null {
   const caps = descriptor.capabilities;
-  if (!caps || !caps.contextWindow || !caps.input || caps.input.length === 0) {
+  if (!descriptor.verified || !caps || !caps.contextWindow || !caps.input || caps.input.length === 0) {
     // No static placeholders: without manager-proven capability fields the
     // provider is not registered and requests pass through unenriched.
     return null;
-  }
-  const headers: Record<string, string> = {};
-  if (caps.fingerprint) {
-    headers[FINGERPRINT_HEADER] = caps.fingerprint;
   }
   const model: ProviderRegistration["models"][number] = {
     id: descriptor.modelId,
@@ -342,12 +392,11 @@ export function providerRegistration(
     // (it reads cost.tiers when an override supplies a partial cost).
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
-  if (Object.keys(headers).length > 0) model.headers = headers;
   return {
     // Pi's openai-completions transport appends /chat/completions to the base
     // URL; the manager's inference route is /v1/chat/completions.
     baseUrl: descriptor.origin.replace(/\/+$/, "") + "/v1",
-    apiKey: token,
+    apiKey: MANAGED_API_KEY,
     api: "openai-completions",
     authHeader: true,
     models: [model],
