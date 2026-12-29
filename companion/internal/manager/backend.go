@@ -535,6 +535,11 @@ func (b *Backend) NativeDrainState(ctx context.Context) (idle bool, known bool) 
 		if err := dec.Decode(&status); err != nil {
 			return false, false
 		}
+		// Require a single complete document: trailing bytes or a concatenated
+		// second value are unknown (fail closed), never silently accepted.
+		if _, err := dec.Token(); err != io.EOF {
+			return false, false
+		}
 		count, ok := status["active_requests"].(json.Number)
 		if !ok {
 			return false, false

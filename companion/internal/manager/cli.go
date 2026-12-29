@@ -155,10 +155,10 @@ func cliStop() int {
 //
 // Pin note (Pi 1.6.0 argument parsing): `--mode` accepts ONLY the space form
 // with a following non-dash value of exactly text|json|rpc (case-sensitive);
-// `--mode=value` is not parsed as a mode by the pin (it becomes an
-// unrecognized argument) — both spellings are detected defensively here. Print
-// mode is `-p`/`--print`. `--mode text`, bare invocations, and everything else
-// stay on the interactive managed path.
+// `--mode=value` is NOT parsed as a mode by the pin (it becomes an
+// unrecognized argument and Pi runs its default interactive mode), so it must
+// not bypass management here. Print mode is `-p`/`--print`. `--mode text`,
+// bare invocations, and everything else stay on the interactive managed path.
 func headlessArg(args []string) bool {
 	for i, a := range args {
 		switch {
@@ -169,10 +169,6 @@ func headlessArg(args []string) bool {
 				if v := args[i+1]; v == "json" || v == "rpc" {
 					return true
 				}
-			}
-		case strings.HasPrefix(a, "--mode="):
-			if v := strings.TrimPrefix(a, "--mode="); v == "json" || v == "rpc" {
-				return true
 			}
 		}
 	}

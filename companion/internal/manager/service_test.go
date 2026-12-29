@@ -1312,3 +1312,30 @@ func TestStopDeclinesOnQuotedNativeCount(t *testing.T) {
 		t.Fatalf("shutdown error = %v, want a drain decline", err)
 	}
 }
+
+// TestStopDeclinesOnTrailingGarbageNativeStatus proves the native status
+// observation requires exactly one complete JSON document: trailing bytes or a
+// concatenated second value are unknown (fail closed), never accepted.
+func TestStopDeclinesOnTrailingGarbageNativeStatus(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.DrainTimeout = 300 * time.Millisecond
+	for _, trailer := range []string{"garbage", `{"active_requests":0}`} {
+		fb.mu.Lock()
+		fb.statusTrailer = trailer
+		fb.mu.Unlock()
+		err := s.Shutdown(context.Background())
+		if err == nil {
+			t.Fatalf("Shutdown accepted a native status with trailing bytes %q", trailer)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "drain") {
+			t.Fatalf("shutdown error = %v, want a drain decline", err)
+		}
+	}
+	fb.mu.Lock()
+	fb.statusTrailer = ""
+	fb.mu.Unlock()
+}

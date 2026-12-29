@@ -258,7 +258,6 @@ func headlessStub(t *testing.T) (argvFile, envFile string) {
 func TestHeadlessArgDetection(t *testing.T) {
 	headless := [][]string{
 		{"--mode", "json"}, {"--mode", "rpc"},
-		{"--mode=json"}, {"--mode=rpc"},
 		{"-p"}, {"--print"},
 		{"-p", "hello prompt"},
 		{"--mode", "json", "--session", "abc"},
@@ -273,7 +272,9 @@ func TestHeadlessArgDetection(t *testing.T) {
 		{},
 		{"--session", "abc"},
 		{"--mode", "text"},
-		{"--mode=text"},
+		// The pin does not parse `--mode=value` as a mode (unrecognized
+		// argument -> default interactive mode), so it is NOT headless.
+		{"--mode=json"}, {"--mode=rpc"}, {"--mode=text"},
 		{"--mode"},
 		{"--mode", "JSON"},
 	}
@@ -290,7 +291,6 @@ func TestHeadlessArgDetection(t *testing.T) {
 func TestCLIPiHeadlessPassThroughNoManagement(t *testing.T) {
 	forms := [][]string{
 		{"--mode", "json"}, {"--mode", "rpc"},
-		{"--mode=json"}, {"--mode=rpc"},
 		{"-p"}, {"--print"},
 	}
 	for _, form := range forms {
