@@ -436,101 +436,124 @@ def _cold_write_config(path, model_id, record, port):
     path.write_text(
         'apiKeys:\n  - "${env.SPLASH_MAN_UPSTREAM_KEY}"\ncaptureBuffer: 0\nhealthCheckTimeout: 15\nstartPort: %d\nmodels:\n  planner:\n    cmd: python3 %s ${PORT} --model-id %s --record %s --pace-ms 120\n    checkEndpoint: /ready\n    metadata:\n      splash_model_id: %s\n' % (port, FIXTURE, model_id, record, model_id))
 
-def _cold_descendants(root_pid):
+def _proc_info(pid):
     try:
-        r = subprocess.run(['ps', '-eo', 'pid=,ppid=,command='], capture_output=True, text=True, timeout=5)
-    except Exception:
-        return []
-    children = {}
+        r = subprocess.run(["ps", "-o", "lstart=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0 or not r.stdout.strip(): return None
+        parts = r.stdout.strip().split(None, 5)  # Mon DD HH:MM:SS YYYY command...
+        return {"birth": " ".join(parts[:5]), "command": parts[5] if len(parts) > 5 else ""}
+    except Exception: return None
+
+def _ps_rows():
+    try:
+        r = subprocess.run(["ps", "-eo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5)
+    except Exception: return []
+    rows = []
     for line in r.stdout.splitlines():
         parts = line.split(None, 2)
         if len(parts) == 3:
-            try: children.setdefault(int(parts[1]), []).append(int(parts[0]))
+            try: rows.append((int(parts[0]), int(parts[1]), parts[2]))
             except ValueError: pass
-    out, stack = [], [root_pid]
-    seen = set()
+    return rows
+
+def _descendants_of(roots):
+    rows = _ps_rows(); children = {}
+    for pid, ppid, _ in rows: children.setdefault(ppid, []).append(pid)
+    out, stack, seen = [], list(roots), set()
     while stack:
         pid = stack.pop()
         if pid in seen: continue
         seen.add(pid)
-        for c in children.get(pid, []):
-            out.append(c); stack.append(c)
+        for c in children.get(pid, []): out.append(c); stack.append(c)
     return out
 
-def _captured_cold_pids(entry):
-    pids = []
-    for rec in entry.get('wrapper_records', []):
-        try:
-            d = json.loads(Path(rec).read_text())
-            if d.get('child_ppid') == d.get('wrapper_pid') and isinstance(d.get('child_pid'), int):
-                pids.append(d['child_pid'])
-        except Exception:
-            pass
-    return pids
+def _is_serve_cmd(cmd, splash_man):
+    toks = cmd.split()
+    return "__serve" in toks and any(os.path.realpath(tok) == os.path.realpath(splash_man) for tok in toks)
 
-def cleanup_cold_namespace(entry, splash_man, signal_fn=None, descendants_fn=None, verify_fn=None):
-    """Authenticated stop in the namespace's exact scratch env/work; forced
-    recovery ONLY via independently captured wrapper child_pids + descendants
-    whose command is `splash_man __serve`. Never signals a descriptor PID.
-    Returns True only when absence is verified."""
-    signal_fn = signal_fn or (lambda pid, sig: os.kill(pid, sig))
-    descendants_fn = descendants_fn or _cold_descendants
-    key = 'cold:%s' % entry['name']
-    CLEANUP.setdefault(key, {'natural_stop': None, 'forced': [], 'verified_gone': False})
-    if entry.get('_cleaned'): return CLEANUP[key]['verified_gone']
-    entry['_cleaned'] = True
-    # Capture origin/instance BEFORE any stop attempt (descriptor may vanish).
+def _capture_daemon_identity(entry, splash_man, roots):
+    """While launchers are live: find __serve descendants by ancestry only
+    (never descriptor pid), record pid + birth + command. Also capture
+    origin (URL only) independently for listener-closed proof."""
+    if not entry.get("desc"):
+        return
+    for pid in _descendants_of(roots):
+        info = _proc_info(pid)
+        if info and _is_serve_cmd(info["command"], splash_man) and pid not in owned_pids:
+            entry["daemon_identity"] = {"pid": pid, "birth": info["birth"], "command": info["command"]}
+            break
     try:
-        before = json.loads(Path(entry['desc']).read_text())
-        entry['origin'] = before.get('origin'); entry['instance'] = before.get('instance')
+        d = json.loads(Path(entry["desc"]).read_text())
+        if d.get("origin"): entry["origin"] = d["origin"]
     except Exception: pass
-    env, work = entry['env'], entry['work']
-    natural = False
-    try:
-        r = subprocess.run([splash_man, 'stop'], env=env, cwd=work, capture_output=True, text=True, timeout=15)
-        natural = (r.returncode == 0)
-    except Exception:
-        natural = False
-    CLEANUP[key]['natural_stop'] = natural
-    gone = verify_fn(entry) if verify_fn else _cold_gone(entry, splash_man, env, work, entry.get('origin'))
-    if gone:
-        CLEANUP[key]['verified_gone'] = True; return True
-    # Forced recovery: only identities captured from wrapper records.
-    candidates = []
-    for root in _captured_cold_pids(entry):
-        candidates += descendants_fn(root)
-    for pid in candidates:
-        try:
-            cmd = Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\x00', b' ').decode(errors='ignore') if os.path.exists('/proc/%d/cmdline' % pid) else None
-            if cmd is None:
-                r = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=5)
-                cmd = r.stdout.strip()
-            toks = cmd.split()
-            if '__serve' in toks and any(os.path.realpath(tok) == os.path.realpath(splash_man) for tok in toks):
-                CLEANUP[key]['forced'].append(pid)
-        except Exception: pass
-    for pid in CLEANUP[key]['forced']:
-        try: signal_fn(pid, signal.SIGTERM)
-        except Exception: pass
-    time.sleep(0.5)
-    for pid in CLEANUP[key]['forced']:
-        try:
-            if os.path.exists('/proc/%d' % pid) or os.kill(pid, 0) is None: signal_fn(pid, signal.SIGKILL)
-        except ProcessLookupError: pass
-        except Exception: pass
-    gone = verify_fn(entry) if verify_fn else _cold_gone(entry, splash_man, env, work, entry.get('origin'))
-    CLEANUP[key]['verified_gone'] = bool(gone)
-    return bool(gone)
 
-def _cold_gone(entry, splash_man, env, work, origin):
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
+def _identity_still_valid(entry, splash_man):
+    ident = entry.get("daemon_identity")
+    if not ident: return False
+    info = _proc_info(ident["pid"])
+    return bool(info and info["birth"] == ident["birth"] and info["command"] == ident["command"]
+                and _is_serve_cmd(info["command"], splash_man) and ident["pid"] not in owned_pids)
+
+def _cold_gone(entry, splash_man, env, work, deadline=5.0):
+    """Verified gone only: plain-text `phase: stopped` + descriptor absent +
+    previously known origin listener closed. Unknown origin => unverified."""
+    if not entry.get("origin"): return False
+    try: port = int(str(entry["origin"]).rsplit(":", 1)[1])
+    except Exception: return False
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
         try:
-            r = subprocess.run([splash_man, 'status'], env=env, cwd=work, capture_output=True, text=True, timeout=10)
-            if r.returncode == 0 and json.loads(r.stdout).get('phase') == 'stopped': return True
+            r = subprocess.run([splash_man, "status"], env=env, cwd=work, capture_output=True, text=True, timeout=10)
+            entry.setdefault("_last_status", {"rc": r.returncode, "stopped": "phase: stopped" in (r.stdout or "")})
+            if r.returncode == 0 and "phase: stopped" in (r.stdout or "") and not Path(entry["desc"]).exists() and not port_open(port):
+                return True
         except Exception: pass
         time.sleep(0.1)
-    return not Path(entry['desc']).exists()
+    return False
+
+def cleanup_cold_namespace(entry, splash_man, signal_fn=None):
+    """Bounded cleanup in the namespace's exact scratch env/work. Authenticated
+    stop, retried once; forced recovery only for a daemon identity captured
+    while launchers were live, re-verified (pid+birth+command) before any
+    signal. Never signals a descriptor PID. _cleaned set only on verified
+    success, so a failed cleanup is retried by the next finally/teardown.
+    Returns True only when absence is verified; never converts a failed
+    natural stop into a pass."""
+    signal_fn = signal_fn or (lambda pid, sig: os.kill(pid, sig))
+    key = "cold:%s" % entry["name"]
+    rec = CLEANUP.setdefault(key, {"attempts": 0, "stop_rc": None, "verified_gone": False, "forced": [], "origin_known": False})
+    if entry.get("_cleaned"): return True
+    if rec.get("attempts", 0) >= 3: return False
+    rec["attempts"] += 1
+    env, work = entry["env"], entry["work"]
+    if not entry.get("daemon_identity") and entry.get("_live_roots"):
+        _capture_daemon_identity(entry, splash_man, entry["_live_roots"])
+    try:
+        before = json.loads(Path(entry["desc"]).read_text())
+        if before.get("origin"): entry["origin"] = before["origin"]
+    except Exception: pass
+    rec["origin_known"] = bool(entry.get("origin"))
+    for _attempt in range(2):  # stop + verify, retry cleanup only
+        try:
+            r = subprocess.run([splash_man, "stop"], env=env, cwd=work, capture_output=True, text=True, timeout=15)
+            rec["stop_rc"] = r.returncode
+        except Exception: rec["stop_rc"] = -1
+        if _cold_gone(entry, splash_man, env, work):
+            entry["_cleaned"] = True; rec["verified_gone"] = True; return True
+    if _identity_still_valid(entry, splash_man):
+        pid = entry["daemon_identity"]["pid"]
+        rec["forced"] = [pid]
+        try: signal_fn(pid, signal.SIGTERM)
+        except Exception: pass
+        time.sleep(0.5)
+        if _identity_still_valid(entry, splash_man):
+            try: signal_fn(pid, signal.SIGKILL)
+            except Exception: pass
+            time.sleep(0.25)
+        if _cold_gone(entry, splash_man, env, work):
+            entry["_cleaned"] = True; rec["verified_gone"] = True; return True
+    rec["verified_gone"] = False
+    return False
 
 def _cold_stop_natural(splash_man, env, work, descriptor, origin):
     try:
@@ -586,6 +609,13 @@ def cold_contention(splash_man, package_dir):
             masters.append(m)
             procs.append(p)
         barrier.write_text('go')
+        for _e in COLD_NAMESPACES:
+            if _e['name'] == base.name:
+                _e['_live_roots'] = [p.pid for p in procs]
+                for _ in range(40):
+                    _capture_daemon_identity(_e, splash_man, _e['_live_roots'])
+                    if _e.get('daemon_identity') and _e.get('origin'): break
+                    time.sleep(0.2)
         return masters, procs
     def close_masters(masters):
         for m in masters:

@@ -620,6 +620,8 @@ func TestRunningRejectsCaseVariantKeys(t *testing.T) {
 		"entry capital proxy":      `{"running":[{"model":"m","state":"ready","Proxy":"http://127.0.0.1:1"}]}`,
 		"entry mixed proxy":        `{"running":[{"model":"m","state":"ready","proxy":"","Proxy":"http://127.0.0.1:1"}]}`,
 		"entry non-string model":   `{"running":[{"model":1,"state":"ready","proxy":"","cmd":""}]}`,
+		"entry long-s state":       `{"running":[{"model":"m","ſtate":"ready","proxy":"","cmd":""}]}`,
+		"entry long-s top-level":   `{"ſtate":[]}`,
 		"canonical":                `{"running":[{"model":"m","state":"ready","proxy":"http://127.0.0.1:9","cmd":"x"}]}`,
 	}
 	for name, body := range cases {
@@ -629,10 +631,14 @@ func TestRunningRejectsCaseVariantKeys(t *testing.T) {
 			b := &Backend{origin: srv.URL, client: loopbackClient()}
 			entries, err := b.Running(context.Background())
 			if name == "canonical" {
-				if err != nil || len(entries) != 1 || entries[0].Proxy != "http://127.0.0.1:9" { t.Fatalf("canonical = %+v err=%v", entries, err) }
+				if err != nil || len(entries) != 1 || entries[0].Proxy != "http://127.0.0.1:9" {
+					t.Fatalf("canonical = %+v err=%v", entries, err)
+				}
 				return
 			}
-			if err == nil { t.Fatalf("Running() accepted case-variant %s", body) }
+			if err == nil {
+				t.Fatalf("Running() accepted case-variant %s", body)
+			}
 		})
 	}
 }

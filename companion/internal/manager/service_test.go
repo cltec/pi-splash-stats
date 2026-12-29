@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,27 +107,32 @@ type recordingWriter struct {
 	stoppedAtWrite *atomic.Bool
 	wrote          *atomic.Bool
 	seen           *atomic.Bool
+	mu             sync.Mutex
+	events         []string
 }
 
-func (w *recordingWriter) sample() {
+func (w *recordingWriter) sample(event string) {
 	if w.seen.CompareAndSwap(false, true) {
 		w.stoppedAtWrite.Store(w.stopped.Load())
 	}
 	w.wrote.Store(true)
+	w.mu.Lock()
+	w.events = append(w.events, event)
+	w.mu.Unlock()
 }
 
 func (w *recordingWriter) WriteHeader(code int) {
-	w.sample()
+	w.sample("header")
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *recordingWriter) Write(p []byte) (int, error) {
-	w.sample()
+	w.sample("write")
 	return w.ResponseWriter.Write(p)
 }
 
 func (w *recordingWriter) Flush() {
-	w.sample()
+	w.sample("flush")
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -135,9 +141,13 @@ func (w *recordingWriter) Flush() {
 func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
 	s := newTestService(t, testCfgModels())
 	var stopped, wrote, seen, stoppedAtWrite atomic.Bool
-	s.SetOnStopped(func() { stopped.Store(true) })
+	notified := make(chan struct{})
+	var once sync.Once
+	s.SetOnStopped(func() { stopped.Store(true); once.Do(func() { close(notified) }) })
+	rw := &recordingWriter{ResponseWriter: nil, stopped: &stopped, stoppedAtWrite: &stoppedAtWrite, wrote: &wrote, seen: &seen}
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.handler().ServeHTTP(&recordingWriter{ResponseWriter: w, stopped: &stopped, stoppedAtWrite: &stoppedAtWrite, wrote: &wrote, seen: &seen}, r)
+		rw.ResponseWriter = w
+		s.handler().ServeHTTP(rw, r)
 	})
 	srv := httptest.NewServer(h)
 	defer srv.Close()
@@ -154,34 +164,61 @@ func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
 	if _, err := io.ReadAll(resp.Body); err != nil {
 		t.Fatalf("read stop body: %v", err)
 	}
-	if !wrote.Load() {
-		t.Fatal("stop handler never wrote a response")
-	}
-	if seen.Load() && stoppedAtWrite.Load() {
-		t.Fatal("onStopped fired before the stop response was written/flushed")
-	}
-	if !stopped.Load() {
+	select {
+	case <-notified:
+	case <-time.After(2 * time.Second):
 		t.Fatal("onStopped not fired after stop response")
+	}
+	if !wrote.Load() || seen.Load() && stoppedAtWrite.Load() {
+		t.Fatalf("response not written before notification (wrote=%v stoppedAtWrite=%v)", wrote.Load(), stoppedAtWrite.Load())
+	}
+	rw.mu.Lock()
+	events := append([]string(nil), rw.events...)
+	rw.mu.Unlock()
+	idx := func(e string) int {
+		for i, v := range events {
+			if v == e {
+				return i
+			}
+		}
+		return -1
+	}
+	if idx("write") < 0 || idx("flush") < 0 || idx("flush") < idx("write") {
+		t.Fatalf("response order events=%v, want write before flush", events)
 	}
 }
 
 func TestStopResponseFullyFramedBeforeStoppedSignal(t *testing.T) {
 	s := newTestService(t, testCfgModels())
 	var stopped atomic.Bool
-	s.SetOnStopped(func() { stopped.Store(true) })
+	notified := make(chan struct{})
+	var once sync.Once
+	s.SetOnStopped(func() { stopped.Store(true); once.Do(func() { close(notified) }) })
 	srv := httptest.NewServer(s.handler())
 	defer srv.Close()
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/manager/v1/stop", nil)
 	req.Header.Set("Authorization", "Bearer "+s.Token())
 	resp, err := srv.Client().Do(req)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil { t.Fatalf("stop body read: %v", err) }
-	if resp.ContentLength < 0 || int(resp.ContentLength) != len(body) { t.Fatalf("Content-Length %d != body %d", resp.ContentLength, len(body)) }
+	if err != nil {
+		t.Fatalf("stop body read: %v", err)
+	}
+	if resp.ContentLength < 0 || int(resp.ContentLength) != len(body) {
+		t.Fatalf("Content-Length %d != body %d", resp.ContentLength, len(body))
+	}
 	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil || doc["phase"] != "stopped" { t.Fatalf("stop ack body=%s err=%v", body, err) }
-	if !stopped.Load() { t.Fatal("onStopped not fired after full ack read") }
+	if err := json.Unmarshal(body, &doc); err != nil || doc["phase"] != "stopped" {
+		t.Fatalf("stop ack body=%s err=%v", body, err)
+	}
+	select {
+	case <-notified:
+	case <-time.After(2 * time.Second):
+		t.Fatal("onStopped not fired after full ack read")
+	}
 }
 
 func TestServiceStateRequiresAuthAndIsMonotonic(t *testing.T) {
@@ -805,7 +842,7 @@ func TestVerifiedCapabilitiesCarriesThinkingAndMidConvo(t *testing.T) {
 	ready := "planner"
 	st := StateResponse{ReadyModelID: &ready, Models: []ModelState{{ID: "planner", Verified: &VerifiedMetadata{
 		ContextWindow: 65536, MaxTokens: 32768, Input: []string{"text"}, Reasoning: true,
-		ThinkingLevelMap: map[string]string{"off": "none", "low": "low", "high": "high"},
+		ThinkingLevelMap:               map[string]string{"off": "none", "low": "low", "high": "high"},
 		SupportsMidConvoSystemMessages: true, Fingerprint: "fp-1"}}}}
 	got := verifiedCapabilities(st)
 	if got == nil {
@@ -1533,4 +1570,59 @@ func TestStopDeclinesOnTrailingGarbageNativeStatus(t *testing.T) {
 	fb.mu.Lock()
 	fb.statusTrailer = ""
 	fb.mu.Unlock()
+}
+
+func TestDeferredFinalizerWaitsForOwnershipLock(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	dir := s.runtimeDir()
+	for _, name := range []string{DescriptorFileName, ActiveConfigFileName} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}
+	go func() { _ = srv.Serve(ln) }()
+	s.mu.Lock()
+	s.server = srv
+	s.serverPending = true
+	s.mu.Unlock()
+
+	unlock, err := acquireOwnershipLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Shutdown(context.Background()) }()
+	time.Sleep(200 * time.Millisecond)
+	s.mu.Lock()
+	pending := s.serverPending
+	s.mu.Unlock()
+	if !pending {
+		t.Fatal("pending cleared before ownership lock acquired")
+	}
+	if _, err := os.Stat(filepath.Join(dir, DescriptorFileName)); err != nil {
+		t.Fatalf("descriptor removed before lock: %v", err)
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("finalizer: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("finalizer did not complete after lock release")
+	}
+	s.mu.Lock()
+	pending = s.serverPending
+	s.mu.Unlock()
+	if pending {
+		t.Fatal("pending not cleared after finalizer")
+	}
+	if _, err := os.Stat(filepath.Join(dir, DescriptorFileName)); !os.IsNotExist(err) {
+		t.Fatalf("descriptor remains: %v", err)
+	}
 }

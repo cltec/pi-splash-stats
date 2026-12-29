@@ -606,10 +606,7 @@ func writeFramedJSONResp(w http.ResponseWriter, code int, v any) error {
 		}
 		body = body[n:]
 	}
-	if fl, ok := w.(http.Flusher); ok {
-		fl.Flush()
-	}
-	return nil
+	return http.NewResponseController(w).Flush()
 }
 
 // serveChat applies admission (drain/busy, known model, ready identity) and
@@ -839,22 +836,49 @@ func (s *Service) signalStopped() {
 	}
 }
 
-func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool, stopServer bool) error {
+// finalizePending gracefully shuts down a server whose stop ack was already
+// flushed by the stop handler. It acquires the ownership lock BEFORE closing
+// the old listener or unlinking runtime files, and only clears pending
+// ownership after acquisition succeeds and ownership is re-verified, so a
+// concurrent replacement cannot lose its descriptor/config.
+func (s *Service) finalizePending(ctx context.Context, notifyOnSuccess bool) error {
+	dir := s.runtimeDir()
+	unlock, err := acquireOwnershipLock(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s.mu.Lock()
-	if !s.running && s.serverPending && stopServer {
-		var srv = s.server
-		s.server, s.serverPending, s.listener = nil, false, nil
+	if !s.serverPending || s.running {
 		s.mu.Unlock()
+		return nil
+	}
+	var srv = s.server
+	s.server, s.serverPending, s.listener = nil, false, nil
+	s.mu.Unlock()
+	if srv != nil {
 		shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_ = srv.Shutdown(shutdownCtx)
 		cancel()
-		_ = os.Remove(filepath.Join(s.runtimeDir(), DescriptorFileName))
-		_ = os.Remove(filepath.Join(s.runtimeDir(), ActiveConfigFileName))
-		if notifyOnSuccess {
-			s.signalStopped()
-		}
-		return nil
 	}
+	_ = os.Remove(filepath.Join(dir, DescriptorFileName))
+	_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
+	if notifyOnSuccess {
+		s.signalStopped()
+	}
+	return nil
+}
+
+func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool, stopServer bool) error {
+	if !s.running && stopServer {
+		s.mu.Lock()
+		pending := s.serverPending
+		s.mu.Unlock()
+		if pending {
+			return s.finalizePending(ctx, notifyOnSuccess)
+		}
+	}
+	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
 		return nil

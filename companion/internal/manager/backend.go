@@ -579,17 +579,17 @@ func (b *Backend) Running(ctx context.Context) ([]RunningEntry, error) {
 		}
 		var e RunningEntry
 		for k, v := range entry {
-			field, canonical := "", false
-			switch strings.ToLower(k) {
-			case "model": field, canonical = "model", k == "model"
-			case "state": field, canonical = "state", k == "state"
-			case "proxy": field, canonical = "proxy", k == "proxy"
-			case "cmd": field, canonical = "cmd", k == "cmd"
+			field := ""
+			for _, canonical := range []string{"model", "state", "proxy", "cmd"} {
+				if strings.EqualFold(k, canonical) {
+					field = canonical
+					break
+				}
 			}
 			if field == "" {
 				continue // unknown extra fields are ignored
 			}
-			if !canonical {
+			if k != field {
 				return nil, fmt.Errorf("malformed /running response: entry %d non-canonical key %q", i, k)
 			}
 			s, ok := v.(string)
@@ -597,10 +597,14 @@ func (b *Backend) Running(ctx context.Context) ([]RunningEntry, error) {
 				return nil, fmt.Errorf("malformed /running response: entry %d field %q is not a string", i, field)
 			}
 			switch field {
-			case "model": e.Model = s
-			case "state": e.State = s
-			case "proxy": e.Proxy = s
-			case "cmd": e.Cmd = s
+			case "model":
+				e.Model = s
+			case "state":
+				e.State = s
+			case "proxy":
+				e.Proxy = s
+			case "cmd":
+				e.Cmd = s
 			}
 		}
 		out = append(out, e)
