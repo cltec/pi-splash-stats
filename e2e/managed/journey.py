@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """Managed one-model journey: real Pi + packed extension + Go manager + v286.
 
-Scenario launch (Task 1): configure one Splash entry, start the fixture-owned
-FOREGROUND daemon (`splash-man __serve`, tracked Popen in its own session),
-run `splash-man pi` against it, see managed statistics on a prompt in a real
-Pi terminal, exit Pi (draining the PTY while waiting — an unread PTY deadlocks
-the child on write), observe the service still up (`splash-man status`), reopen
-Pi on the SAME managed instance, then explicitly stop it and verify the
-foreground daemon returns rc 0. Every child runs in a dedicated temporary
-HOME/agent dir/workdir with an allowlisted environment; only loopback traffic;
-no live Splash service or model store is touched. No detached daemon is ever
-spawned: `splash-man pi` reuses the descriptor this journey owns.
+Scenario launch (Task 1): configure one Splash entry, run `splash-man pi` in a
+real Pi terminal (which starts the detached daemon), see managed statistics on
+a prompt, exit Pi (draining the PTY while waiting: an unread PTY deadlocks the
+child on write), reopen Pi on the SAME managed instance, then explicitly Stop it.
+Every child runs in a dedicated temporary HOME/agent dir/workdir with an
+allowlisted environment; only loopback traffic; no live Splash service or model
+store is touched.
 
-The whole journey is hard-capped by a monotonic budget (default 75s, override
+Linux only (CI, or `act -j managed`). The harness is a child subreaper, so the
+detached daemon and its backends reparent to it. A process counts as gone only
+once the harness has reaped it (see reaper.py).
+
+The whole journey is hard-capped by a monotonic budget (default 240s, override
 SPLASH_JOURNEY_BUDGET_S): every wait and subprocess timeout is clamped to the
-remaining budget, and exhausting it fails the run explicitly — no retries.
+remaining budget, and exhausting it fails the run explicitly, with no retries.
 
-Exit codes: 0 pass, 1 assertion failure, 2 blocked (missing prerequisite).
+Required: PI_BIN, LLAMA_SWAP_BIN. Optional: SPLASH_MAN_BIN (else built from the
+worktree), PACKAGE_ARCHIVE (else packed from the worktree),
+SPLASH_JOURNEY_EVIDENCE_DIR. All paths absolute.
+
+Exit codes: 0 pass, 1 failure (including a missing prerequisite).
 Evidence: sanitized schema-1 result under journey-evidence/ (gitignored).
 """
 import hashlib
@@ -25,7 +30,7 @@ import os
 import urllib.request
 import pty
 import select
-import signal
+import shlex
 import socket
 import subprocess
 import sys
@@ -33,26 +38,26 @@ import tempfile
 import time
 from pathlib import Path
 
+import reaper
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 SDD = REPO / ".superpowers" / "sdd" / "2026-12-28-splash-manager"
 QUALITY = json.loads((REPO / "scripts" / "quality.json").read_text())
 
-DEFAULT_PI = SDD / "tools" / "pi" / "node_modules" / ".bin" / "pi"
-DEFAULT_SWAP = SDD / "tools" / "llama-swap-v286" / "llama-swap"
 FIXTURE = HERE / "splash_fixture.py"
 
 BUDGET = float(os.environ.get("SPLASH_JOURNEY_BUDGET_S", "240"))
 DEADLINE = float("inf")   # set by main(); every wait clamps to this
 
 checks = []
-owned_pids = []           # tracked child pids (PTY drivers + foreground daemon)
-owned_procs = []          # tracked Popen objects, waited/reaped in teardown
+owned_pids = []           # PIDs of the PTY drivers we started (never signalled from here)
 owned_masters = []        # PTY masters we opened
 RUN_ORIGIN = None         # origin of the manager this run owns
 RUN_ROOT = None           # temporary run root (outside the repo)
 CLEANUP = {}             # proven-tie cleanup evidence for the result document
 COLD_NAMESPACES = []     # registered BEFORE any cold launch; cleaned on every exit path
+REAPER = reaper.Reaper() # the only authority on "gone"; tests inject a fake
 
 
 class BudgetExceeded(Exception):
@@ -67,21 +72,6 @@ def cap(base):
     return min(base, left)
 
 
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except (ProcessLookupError, PermissionError):
-        return False
-
-
-def _signal(pid, sig):
-    try:
-        os.kill(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 def _write(master, data):
     try:
         os.write(master, data)
@@ -90,70 +80,45 @@ def _write(master, data):
 
 
 def teardown(splash_man, env, work):
-    """Owned-process hygiene in `finally`: authenticated stop first (private
-    HOME descriptor), then SIGTERM/KILL of every tracked pid with bounded
-    waits, then reap of every tracked Popen, then PTY closes and a bounded
-    listener-gone proof. Never signals anything it does not own; no external
-    process scan; no unbounded waits."""
-    steps = {}
-    for _ce in list(COLD_NAMESPACES):  # cold namespaces on every error path, incl. exceptions before per-pair finally
-        try: cleanup_cold_namespace(_ce, splash_man)
-        except Exception: pass
-    # Teardown never raises on budget: bounds here are raw and generous,
-    # because owned-process hygiene outranks the journey time budget.
+    """Cleanup proof, run in `finally` on every path: authenticated stop, then
+    reap until ECHILD. A leftover process FAILS the run; forced recovery only
+    tidies up afterwards. Bounds are raw (not clamped to the journey budget)
+    because hygiene outranks the time budget."""
+    for entry in list(COLD_NAMESPACES):  # including exceptions before per-pair finally
+        if not entry.get("_cleaned"):
+            try: cleanup_cold_namespace(entry, splash_man)
+            except Exception: pass
     try:
         rc, _, _ = run([splash_man, "stop"], env, str(work), timeout=10)
-        steps["cli_stop_rc"] = rc
+        CLEANUP["cli_stop_rc"] = rc
     except Exception as exc:
-        steps["cli_stop_rc"] = "error:" + type(exc).__name__
-    tracked = list(owned_pids)
-    for pid in tracked:
-        _signal(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and any(_alive(p) for p in tracked):
-        time.sleep(0.05)
-    stubborn = [p for p in tracked if _alive(p)]
-    for pid in stubborn:
-        _signal(pid, signal.SIGKILL)
-    time.sleep(0.25)
-    # Reap every tracked child so no zombie survives this run.
-    for proc in owned_procs:
-        try:
-            proc.wait(timeout=1)
-        except Exception:
-            pass
-    steps["survivors_after_term"] = stubborn
-    steps["survivors_after_kill"] = [p for p in tracked if _alive(p)]
+        CLEANUP["cli_stop_rc"] = "error:" + type(exc).__name__
+    natural = REAPER.drain(5)
+    if not natural:
+        CLEANUP["survivors"] = describe_children()  # diagnostic only
+        CLEANUP["recovered"] = REAPER.recover(10)
     for master in owned_masters:
         try:
             os.close(master)
         except OSError:
             pass
     owned_masters.clear()
-    # Owned-daemon proof without any process scan: the recorded origin must
-    # stop answering (bounded socket check); tracked pids reaped above.
-    origin = RUN_ORIGIN
-    if origin:
-        try:
-            port = int(origin.rsplit(":", 1)[1])
-        except ValueError:
-            port = 0
-        gone = True
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.4):
-                    gone = False
-                    break
-            except OSError:
-                break
-            time.sleep(0.1)
-        steps["daemon_listener_gone"] = gone
-    CLEANUP.update(steps)
-    return steps
+    check("cleanup.all_descendants_reaped", natural,
+          "" if natural else {"survivors": CLEANUP["survivors"], "recovered": CLEANUP["recovered"]})
 
 
-EVIDENCE = SDD / "journey-evidence"
+def describe_children():
+    """PID and command name of our remaining children, for evidence only."""
+    out = []
+    try:
+        for pid in reaper.child_pids():
+            out.append({"pid": pid, "comm": Path("/proc/%d/comm" % pid).read_text().strip()})
+    except Exception as exc:
+        out.append({"error": type(exc).__name__})
+    return out
+
+
+EVIDENCE = Path(os.environ.get("SPLASH_JOURNEY_EVIDENCE_DIR") or SDD / "journey-evidence")
 
 
 def check(name, ok, detail=""):
@@ -161,10 +126,11 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (" :: " + str(detail)[:200] if detail else ""), flush=True)
 
 
-def blocked(reason):
-    print("BLOCKED: " + reason, file=sys.stderr)
-    write_evidence(outcome="blocked", error=reason)
-    sys.exit(2)
+def abort(reason):
+    """Missing or wrong prerequisite: a failure, never a skip."""
+    check("prerequisites", False, reason)
+    write_evidence(outcome="fail", error=reason)
+    sys.exit(1)
 
 
 def run(argv, env, cwd=None, timeout=60, input_bytes=None):
@@ -214,7 +180,6 @@ def pty_spawn(argv, env, cwd, winsize=(40, 120)):
     proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd)
     os.close(slave)
     owned_pids.append(proc.pid)   # ownership registered before any assertion
-    owned_procs.append(proc)
     owned_masters.append(master)
     return master, proc
 
@@ -244,6 +209,43 @@ def pty_read(master, deadline, until=None, quiet_ms=1500):
         if buf and time.monotonic() - last > quiet_ms / 1000.0:
             break
     return bytes(buf)
+
+
+def wait_pi_ready(master, seen=b"", timeout_s=15, quiet_s=1.5):
+    """Read until Pi's footer is drawn and output settles. Quiet output alone
+    is not readiness: input typed while Pi is still booting lands in a cooked
+    terminal, merging prompts and commands. Raises at the bound."""
+    buf = bytearray(seen)
+    end = min(time.monotonic() + cap(timeout_s), DEADLINE)
+    last = time.monotonic()
+    while time.monotonic() < end:
+        ready = PI_READY in ANSI_RE.sub(b"", bytes(buf))
+        if ready and time.monotonic() - last >= quiet_s:
+            return bytes(buf)
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            last = time.monotonic()
+    if PI_READY in ANSI_RE.sub(b"", bytes(buf)):
+        return bytes(buf)
+    raise RuntimeError("Pi not ready within %ss" % timeout_s)
+
+
+def write_pi_shim(directory, pi_bin):
+    """`pi` for PATH. `splash-man pi` launches Pi with its own environment
+    allowlist, which drops the harness's offline switches; without them Pi
+    downloads fd/rg and checks for updates during the test."""
+    directory.mkdir(parents=True, exist_ok=True)
+    shim = directory / "pi"
+    shim.write_text("#!/bin/sh\nPI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 exec %s \"$@\"\n" % shlex.quote(pi_bin))
+    shim.chmod(0o755)
+    return str(directory)
 
 
 def drain_contenders_parallel(procs, masters, end):
@@ -377,43 +379,8 @@ def stats_seen(text):
     return any(k in lowered for k in ("prefill", "tok/s")) or any(g in text for g in ("▬", "█", "░"))
 
 
-def spawn_daemon(splash_man, env, work):
-    """Fixture-owned FOREGROUND daemon: tracked Popen in its own session, so
-    `splash-man pi` reuses this descriptor instead of spawning an untracked
-    detached one. stdout/stderr go to a private log under the run root."""
-    log_path = RUN_ROOT / "daemon.log"
-    log = open(log_path, "ab")
-    proc = subprocess.Popen([splash_man, "__serve"], env=env, cwd=str(work),
-                            stdout=log, stderr=subprocess.STDOUT,
-                            start_new_session=True)
-    owned_pids.append(proc.pid)
-    owned_procs.append(proc)
-    return proc
-
-
-def wait_daemon_ready(daemon, splash_man, env):
-    """Bounded (<=10s, budget-clamped) readiness authenticated through the
-    public CLI: `splash-man status` prints the full state document only when
-    a live manager answers hello (a dead/absent manager yields just
-    "phase: stopped"). Fails fast if the daemon died at startup. Never uses
-    the descriptor PID as signal authority."""
-    deadline = min(time.monotonic() + cap(10), DEADLINE)
-    while time.monotonic() < deadline:
-        rc = daemon.poll()
-        if rc is not None:
-            raise RuntimeError("foreground daemon exited at startup with rc=%s" % rc)
-        try:
-            code, out, _ = run([splash_man, "status"], env, timeout=cap(3))
-        except subprocess.TimeoutExpired:
-            code, out = -1, ""
-        if code == 0 and ("ready model:" in out or "revision:" in out):
-            return True
-        time.sleep(0.1)
-    return False
-
-
 def write_evidence(outcome, error=None, redactions=()):
-    evidence_dir = SDD / "journey-evidence"
+    evidence_dir = EVIDENCE
     evidence_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%S")
     path = evidence_dir / ("launch-%s.json" % stamp)
@@ -436,92 +403,6 @@ def _cold_write_config(path, model_id, record, port):
     path.write_text(
         'apiKeys:\n  - "${env.SPLASH_MAN_UPSTREAM_KEY}"\ncaptureBuffer: 0\nhealthCheckTimeout: 15\nstartPort: %d\nmodels:\n  planner:\n    cmd: python3 %s ${PORT} --model-id %s --record %s --pace-ms 120\n    checkEndpoint: /ready\n    metadata:\n      splash_model_id: %s\n' % (port, FIXTURE, model_id, record, model_id))
 
-def _proc_info(pid):
-    try:
-        r = subprocess.run(["ps", "-o", "lstart=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
-        if r.returncode != 0 or not r.stdout.strip(): return None
-        parts = r.stdout.strip().split(None, 5)  # Mon DD HH:MM:SS YYYY command...
-        return {"birth": " ".join(parts[:5]), "command": parts[5] if len(parts) > 5 else ""}
-    except Exception: return None
-
-class _ScanUnknown(Exception):
-    """Process scan could not be proven complete; absence must not be inferred."""
-
-def _ps_rows():
-    try:
-        r = subprocess.run(["ps", "-eo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5)
-    except Exception as exc: raise _ScanUnknown("ps failed") from exc
-    if r.returncode != 0: raise _ScanUnknown("ps rc=%s" % r.returncode)
-    rows = []
-    for line in r.stdout.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3:
-            try: rows.append((int(parts[0]), int(parts[1]), parts[2]))
-            except ValueError: pass
-    return rows
-
-def _descendants_of(roots):
-    rows = _ps_rows(); children = {}
-    for pid, ppid, _ in rows: children.setdefault(ppid, []).append(pid)
-    out, stack, seen = [], list(roots), set()
-    while stack:
-        pid = stack.pop()
-        if pid in seen: continue
-        seen.add(pid)
-        for c in children.get(pid, []): out.append(c); stack.append(c)
-    return out
-
-def _proc_cwd(pid):
-    try:
-        return os.path.realpath(os.readlink("/proc/%d/cwd" % pid))
-    except OSError: pass
-    try:
-        r = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5)
-        for line in r.stdout.splitlines():
-            if line.startswith("n"): return os.path.realpath(line[1:])
-    except Exception: pass
-    return None
-
-def _is_serve_cmd(cmd, splash_man):
-    # Exact argv only: [binary, __serve] — no substring / contains match.
-    toks = cmd.split()
-    return len(toks) == 2 and toks[1] == "__serve" and os.path.realpath(toks[0]) == os.path.realpath(splash_man)
-
-def _find_owned_daemon(entry, splash_man):
-    """Ownership independent of ancestry and descriptor: scan all processes
-    for exact argv + exact isolated scratch cwd (entry['work']). The binary
-    is built once per run into a unique temp dir, so argv+work identifies
-    this namespace's detached daemon even after its launcher exited."""
-    work = os.path.realpath(entry["work"]) if entry.get("work") else None
-    if not work: raise _ScanUnknown("no work")
-    for pid, _ppid, cmd in _ps_rows():
-        if pid in owned_pids or not _is_serve_cmd(cmd, splash_man): continue
-        cwd = _proc_cwd(pid)
-        if cwd is None: raise _ScanUnknown("candidate cwd unresolved")
-        if cwd == work:
-            info = _proc_info(pid)
-            if info is None: raise _ScanUnknown("candidate vanished mid-check")
-            return {"pid": pid, "birth": info["birth"], "command": info["command"], "cwd": work}
-    return None
-
-def _capture_daemon_identity(entry, splash_man, roots=None):
-    # Roots/ancestry deliberately unused: ownership comes from argv+cwd.
-    try: ident = _find_owned_daemon(entry, splash_man)
-    except _ScanUnknown: ident = None
-    if ident: entry["daemon_identity"] = ident
-    try:
-        d = json.loads(Path(entry["desc"]).read_text())
-        if d.get("origin"): entry["origin"] = d["origin"]
-    except Exception: pass
-
-def _identity_still_valid(entry, splash_man):
-    ident = entry.get("daemon_identity")
-    if not ident: return False
-    info = _proc_info(ident["pid"])
-    return bool(info and info["birth"] == ident.get("birth") and info["command"] == ident.get("command")
-                and _is_serve_cmd(info["command"], splash_man) and ident["pid"] not in owned_pids
-                and _proc_cwd(ident["pid"]) == os.path.realpath(entry["work"]))
-
 def _cold_gone(entry, splash_man, env, work, deadline=5.0):
     """Verified gone only: plain-text `phase: stopped` + descriptor absent +
     previously known origin listener closed. Unknown origin => unverified."""
@@ -539,66 +420,24 @@ def _cold_gone(entry, splash_man, env, work, deadline=5.0):
         time.sleep(0.1)
     return False
 
-def cleanup_cold_namespace(entry, splash_man, signal_fn=None):
-    """Bounded cleanup in the namespace's exact scratch env/work. Authenticated
-    stop, retried once; forced recovery only for a daemon identity captured
-    while launchers were live, re-verified (pid+birth+command) before any
-    signal. Never signals a descriptor PID. _cleaned set only on verified
-    success, so a failed cleanup is retried by the next finally/teardown.
-    Returns True only when absence is verified; never converts a failed
-    natural stop into a pass."""
-    signal_fn = signal_fn or (lambda pid, sig: os.kill(pid, sig))
-    key = "cold:%s" % entry["name"]
-    rec = CLEANUP.setdefault(key, {"attempts": 0, "stop_rc": None, "verified_gone": False, "forced": [], "origin_known": False})
+def cleanup_cold_namespace(entry, splash_man):
+    """Failure-path cleanup in the namespace's exact scratch env/work:
+    authenticated stop, then reap to ECHILD; forced recovery of our own kernel
+    children otherwise. Returns True only for a natural, reaped exit: recovery
+    never converts a failed Stop into a pass. Callers run namespaces one at a
+    time, so every child of the harness belongs to this one."""
     if entry.get("_cleaned"): return True
-    if rec.get("attempts", 0) >= 3: return False
-    rec["attempts"] += 1
-    env, work = entry["env"], entry["work"]
-    # No ancestry/descriptor dependency: re-derive from argv+cwd below,
-    # after the launcher may already have exited.
+    rec = CLEANUP.setdefault("cold:%s" % entry["name"], {})
     try:
-        before = json.loads(Path(entry["desc"]).read_text())
-        if before.get("origin"): entry["origin"] = before["origin"]
-    except Exception: pass
-    rec["origin_known"] = bool(entry.get("origin"))
-    for _attempt in range(2):  # stop + verify, retry cleanup only
-        try:
-            r = subprocess.run([splash_man, "stop"], env=env, cwd=work, capture_output=True, text=True, timeout=15)
-            rec["stop_rc"] = r.returncode
-        except Exception: rec["stop_rc"] = -1
-        if _cold_gone(entry, splash_man, env, work):
-            entry["_cleaned"] = True; rec["verified_gone"] = True; return True
-    # Find the owned detached daemon fresh (bounded poll), not from any
-    # captured ancestry/descriptor identity, then re-verify before signals.
-    for _ in range(10):
-        if not entry.get("daemon_identity"):
-            try: entry["daemon_identity"] = _find_owned_daemon(entry, splash_man)
-            except _ScanUnknown: entry["daemon_identity"] = None
-        if entry.get("daemon_identity"): break
-        time.sleep(0.2)
-    if _identity_still_valid(entry, splash_man):
-        pid = entry["daemon_identity"]["pid"]
-        rec["forced"] = [pid]
-        try: signal_fn(pid, signal.SIGTERM)
-        except Exception: pass
-        time.sleep(0.5)
-        if _identity_still_valid(entry, splash_man):
-            try: signal_fn(pid, signal.SIGKILL)
-            except Exception: pass
-            time.sleep(0.25)
-        if _cold_gone(entry, splash_man, env, work):
-            entry["_cleaned"] = True; rec["verified_gone"] = True; return True
-        # Scan-absence proof only when no origin/descriptor exists to
-        # prove via status; known-origin cases must pass _cold_gone.
-        if not entry.get("origin") and not Path(entry["desc"]).exists():
-            for _ in range(5):
-                try: absent = _find_owned_daemon(entry, splash_man) is None
-                except _ScanUnknown: absent = False
-                if absent:
-                    entry["_cleaned"] = True; rec["verified_gone"] = True; return True
-                time.sleep(0.2)
-    rec["verified_gone"] = False
-    return False
+        r = subprocess.run([splash_man, "stop"], env=entry["env"], cwd=entry["work"], capture_output=True, text=True, timeout=15)
+        rec["stop_rc"] = r.returncode
+    except Exception:
+        rec["stop_rc"] = -1
+    rec["natural"] = REAPER.drain(5)
+    if not rec["natural"]:
+        rec["recovered"] = REAPER.recover(10)
+    entry["_cleaned"] = rec["natural"] or rec["recovered"]
+    return rec["natural"]
 
 def _cold_stop_natural(splash_man, env, work, descriptor, origin):
     try:
@@ -616,7 +455,7 @@ def _cold_stop_natural(splash_man, env, work, descriptor, origin):
             gone = True
             break
         time.sleep(0.2)
-    return rc, gone
+    return rc, gone and REAPER.drain(cap(8))
 
 def cold_contention(splash_man, package_dir):
     """Genuine concurrent COLD contenders via public `splash-man pi` on a
@@ -630,14 +469,14 @@ def cold_contention(splash_man, package_dir):
             d.mkdir(parents=True, exist_ok=True)
         e = base_env(str(home), str(agent), str(base))
         e['PATH'] = os.path.pathsep.join([
-            str(Path(os.environ.get('LLAMA_SWAP_BIN') or str(DEFAULT_SWAP)).parent),
-            str(Path(os.environ.get('PI_BIN') or str(DEFAULT_PI)).parent), e['PATH']])
+            write_pi_shim(base / 'bin', os.environ['PI_BIN']),
+            str(Path(os.environ['LLAMA_SWAP_BIN']).parent), e['PATH']])
         cfg = home / '.pi' / 'agent' / 'splash' / 'llama-swap.yaml'
         _cold_write_config(cfg, model_id, str(base / 'requests.jsonl'), 20000 + (os.getpid() % 20000))
         (agent / 'settings.json').write_text(json.dumps({
             'packages': [str(package_dir)],
             'compaction': {'enabled': True, 'keepRecentTokens': 10, 'reserveTokens': 10}}))
-        entry = {'name': base.name, 'env': e, 'work': str(work), 'desc': str(home / '.pi' / 'agent' / 'splash' / 'descriptor.json'), 'wrapper_records': [], 'origin': None}
+        entry = {'name': base.name, 'env': e, 'work': str(work), 'desc': str(home / '.pi' / 'agent' / 'splash' / 'descriptor.json'), 'origin': None}
         COLD_NAMESPACES.append(entry)  # registered before any launch in this namespace
         return base, e, work, home / '.pi' / 'agent' / 'splash' / 'descriptor.json'
     def launch_pair(base, envs):
@@ -647,16 +486,10 @@ def cold_contention(splash_man, package_dir):
         for i, e in enumerate(envs):
             ee = dict(e)
             ee['WRAPPER_BARRIER'] = str(barrier)
-            rec = RUN_ROOT / ('cold-%s-%d.json' % (base.name, i))
-            m, p = spawn_public_pi(wrapper, splash_man, ee, str(base / 'work'), rec.name)
-            for e_ in COLD_NAMESPACES:
-                if e_['name'] == base.name: e_['wrapper_records'].append(str(rec))
+            m, p = spawn_public_pi(wrapper, splash_man, ee, str(base / 'work'), 'cold-%s-%d.json' % (base.name, i))
             masters.append(m)
             procs.append(p)
         barrier.write_text('go')
-        for _e in COLD_NAMESPACES:
-            if _e['name'] == base.name:
-                _capture_daemon_identity(_e, splash_man)  # best-effort only; cleanup re-derives
         return masters, procs
     def close_masters(masters):
         for m in masters:
@@ -672,14 +505,14 @@ def cold_contention(splash_man, package_dir):
         # Same-config cold pair: one instance, both exit 0.
         base, env, work, desc = scratch('cold-same', 'splash-fixture-planner')
         masters, procs = launch_pair(base, [env, env])
-        pty_read(masters[0], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        wait_pi_ready(masters[0])
         inst = None
         if desc.exists():
             try:
                 inst = json.loads(desc.read_text()).get('instanceId')
             except Exception:
                 inst = None
-        pty_read(masters[1], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        wait_pi_ready(masters[1])
         rc1 = exit_pi(procs[0], masters[0], cap(10), bytearray())
         rc2 = exit_pi(procs[1], masters[1], cap(10), bytearray())
         close_masters(masters)
@@ -697,9 +530,9 @@ def cold_contention(splash_man, package_dir):
     finally:
         for _e in COLD_NAMESPACES:
             if _e['name'] == base.name and not _e.get('_cleaned'):
-                try: cleanup_cold_namespace(_e, splash_man)
-                except Exception: pass
-                if not CLEANUP.get('cold:'+_e['name'], {}).get('verified_gone'):
+                try: natural = cleanup_cold_namespace(_e, splash_man)
+                except Exception: natural = False
+                if not natural:
                     check('cold_%s_cleanup' % _e['name'].replace('-', '_'), False, {'cleanup': CLEANUP.get('cold:'+_e['name'])})
     try:
         # Differing-config cold pair: exactly one winner, one natural mismatch.
@@ -721,7 +554,8 @@ def cold_contention(splash_man, package_dir):
         winner_rc = None
         for idx in (0, 1):
             if procs[idx].poll() is None:
-                pty_read(masters[idx], min(time.monotonic() + cap(10), DEADLINE), quiet_ms=1500)
+                # outs is in [contender 1, contender 0] order.
+                wait_pi_ready(masters[idx], seen=outs[1 - idx])
                 winner_rc = exit_pi(procs[idx], masters[idx], cap(10), bytearray())
         close_masters(masters)
         rcs = [procs[0].returncode, procs[1].returncode]
@@ -755,12 +589,16 @@ def cold_contention(splash_man, package_dir):
     finally:
         for _e in COLD_NAMESPACES:
             if _e['name'] == base.name and not _e.get('_cleaned'):
-                try: cleanup_cold_namespace(_e, splash_man)
-                except Exception: pass
-                if not CLEANUP.get('cold:'+_e['name'], {}).get('verified_gone'):
+                try: natural = cleanup_cold_namespace(_e, splash_man)
+                except Exception: natural = False
+                if not natural:
                     check('cold_%s_cleanup' % _e['name'].replace('-', '_'), False, {'cleanup': CLEANUP.get('cold:'+_e['name'])})
 def main():
     global DEADLINE, RUN_ORIGIN, RUN_ROOT
+    try:
+        reaper.become_subreaper()  # before any process is started
+    except Exception as exc:
+        abort(str(exc))
     DEADLINE = time.monotonic() + BUDGET
     backend, scenario = "fixture", "launch"
     args = sys.argv[1:]
@@ -770,39 +608,45 @@ def main():
         if a == "--scenario" and i + 1 < len(args):
             scenario = args[i + 1]
     if backend != "fixture" or scenario != "launch":
-        blocked("only --backend fixture --scenario launch is implemented in this slice")
-    pi_bin = os.environ.get("PI_BIN") or str(DEFAULT_PI)
-    swap_bin = os.environ.get("LLAMA_SWAP_BIN") or str(DEFAULT_SWAP)
+        abort("only --backend fixture --scenario launch is implemented in this slice")
+    pi_bin = os.environ.get("PI_BIN", "")
+    swap_bin = os.environ.get("LLAMA_SWAP_BIN", "")
     if not os.path.isabs(pi_bin) or not os.path.isabs(swap_bin):
-        blocked("PI_BIN/LLAMA_SWAP_BIN must be absolute paths when set")
-    # Pin verification (missing/incompatible prerequisites are BLOCKED, never PASS).
+        abort("PI_BIN and LLAMA_SWAP_BIN are required absolute paths")
+    # Pin verification (missing/incompatible prerequisites FAIL).
     rc, out, _ = run([pi_bin, "--version"], base_env("/tmp", "/tmp", "/tmp"), timeout=cap(10))
     if rc != 0 or out.strip() != str(QUALITY["piVersion"]):
-        blocked("pinned Pi %s not available (got %r)" % (QUALITY["piVersion"], out.strip()))
+        abort("pinned Pi %s not available (got %r)" % (QUALITY["piVersion"], out.strip()))
     rc, out, _ = run([swap_bin, "--version"], base_env("/tmp", "/tmp", "/tmp"), timeout=cap(10))
     if rc != 0 or "v286" not in out:
-        blocked("pinned llama-swap v286 not available (got %r)" % out.strip())
-    # Fresh manager build from this worktree.
-    go_bin_dir = tempfile.mkdtemp(prefix="splash-man-bin-")
-    rc, out, err = run(["go", "-C", str(REPO / "companion"), "build", "-o", go_bin_dir + "/splash-man", "./cmd/splash-man"],
-                       {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "GOPATH": os.path.join(os.environ.get("HOME", "/tmp"), ".go")}, timeout=cap(90))
-    if rc != 0:
-        blocked("go build failed: " + err[:200])
-    splash_man = go_bin_dir + "/splash-man"
+        abort("pinned llama-swap v286 not available (got %r)" % out.strip())
+    splash_man = os.environ.get("SPLASH_MAN_BIN", "")
+    if not splash_man:  # fresh manager build from this worktree
+        splash_man = tempfile.mkdtemp(prefix="splash-man-bin-") + "/splash-man"
+        rc, out, err = run(["go", "-C", str(REPO / "companion"), "build", "-o", splash_man, "./cmd/splash-man"],
+                           {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "GOPATH": os.path.join(os.environ.get("HOME", "/tmp"), ".go")}, timeout=cap(90))
+        if rc != 0:
+            abort("go build failed: " + err[:200])
+    if not os.path.isabs(splash_man) or not os.access(splash_man, os.X_OK):
+        abort("SPLASH_MAN_BIN must be an absolute path to an executable")
     # Packed extension.
     pack_dir = tempfile.mkdtemp(prefix="splash-man-pack-")
-    rc, out, err = run(["npm", "pack", "--pack-destination", pack_dir], {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}, cwd=str(REPO), timeout=cap(60))
-    if rc != 0:
-        blocked("npm pack failed: " + err[:200])
-    tarball = max(Path(pack_dir).glob("*.tgz"), key=lambda p: p.stat().st_mtime)
+    tarball = os.environ.get("PACKAGE_ARCHIVE", "")
+    if not tarball:
+        rc, out, err = run(["npm", "pack", "--pack-destination", pack_dir], {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}, cwd=str(REPO), timeout=cap(60))
+        if rc != 0:
+            abort("npm pack failed: " + err[:200])
+        tarball = str(max(Path(pack_dir).glob("*.tgz"), key=lambda p: p.stat().st_mtime))
+    if not os.path.isabs(tarball) or not os.path.isfile(tarball):
+        abort("PACKAGE_ARCHIVE must be an absolute path to a tarball")
     extract_dir = Path(pack_dir) / "extracted"
     extract_dir.mkdir(parents=True, exist_ok=True)
-    rc, _, err = run(["tar", "-xzf", str(tarball), "-C", str(extract_dir)], {"PATH": os.environ.get("PATH", "")}, timeout=cap(30))
+    rc, _, err = run(["tar", "-xzf", tarball, "-C", str(extract_dir)], {"PATH": os.environ.get("PATH", "")}, timeout=cap(30))
     if rc != 0:
-        blocked("tar extract failed: " + err[:200])
+        abort("tar extract failed: " + err[:200])
     package_dir = extract_dir / "package"
     if not (package_dir / "src" / "index.ts").exists():
-        blocked("packed extension missing src/index.ts")
+        abort("packed extension missing src/index.ts")
 
     # The run root stays OUTSIDE the repository: a cwd inside the repo would
     # trigger Pi's trust dialog and parent-folder resource discovery, breaking
@@ -815,7 +659,7 @@ def main():
     env = base_env(str(home), str(agent), str(root))
     # Explicit internal/test PATH: the pinned tool directories come first so the
     # manager daemon and fixture children resolve exactly these executables.
-    env["PATH"] = os.path.pathsep.join([str(Path(swap_bin).parent), str(Path(pi_bin).parent), env["PATH"]])
+    env["PATH"] = os.path.pathsep.join([write_pi_shim(root / "bin", pi_bin), str(Path(swap_bin).parent), env["PATH"]])
     record_path = root / "fixture-requests.jsonl"
     env_fixture = dict(env)
     env_fixture["SPLASH_FIXTURE_RECORD"] = str(record_path)
@@ -857,7 +701,7 @@ def main():
         # itself spawns the detached daemon. -------------------------------
         wrapper = write_wrapper(root)
         master, proc = spawn_public_pi(wrapper, splash_man, env, str(work), "cold-record.json")
-        first = pty_read(master, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        first = wait_pi_ready(master)
         wrec = read_wrapper_record(RUN_ROOT / "cold-record.json")
         child_ok = bool(wrec) and wrec.get("wrapper_pid") == proc.pid and wrec.get("child_ppid") == proc.pid
         check("cold.wrapper_identity", child_ok, wrec)
@@ -931,8 +775,11 @@ def main():
         desc_pid = None
         if descriptor.exists():
             desc_pid = json.loads(descriptor.read_text()).get("pid")
-        check("launch1.daemon_identity_tracked", daemon_identity_ok(desc_pid, splash_man),
-              {"descriptorPid": desc_pid, "verified": daemon_identity_ok(desc_pid, splash_man)})
+        # The launcher has exited, so the detached daemon must now be our own
+        # adopted child (kernel child list; the descriptor PID is only compared).
+        adopted = reaper.child_pids()
+        check("launch1.daemon_adopted", desc_pid in adopted and desc_pid not in owned_pids,
+              {"descriptorPid": desc_pid, "children": adopted})
         if isinstance(st, dict):
             models = st.get("models") or []
             verified_fp_ok = any(
@@ -948,8 +795,8 @@ def main():
               {"rc": rc_status, "out": out_status.strip()[:120]})
         mA, pA = spawn_public_pi(wrapper, splash_man, env, str(work), "conc-a.json")
         mB, pB = spawn_public_pi(wrapper, splash_man, env, str(work), "conc-b.json")
-        bootA = pty_read(mA, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
-        bootB = pty_read(mB, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+        bootA = wait_pi_ready(mA)
+        bootB = wait_pi_ready(mB)
         for m in (mA, mB):
             try: os.write(m, b"\x15\x1b[200~say pong again\x1b[201~\r")
             except OSError: pass
@@ -1027,9 +874,8 @@ def main():
         rc_after, out_after, _ = run([splash_man, "status"], env, str(work), timeout=cap(10))
         check("stop.status_stopped", rc_after == 0 and "phase: stopped" in out_after, out_after.strip()[:80])
         check("stop.descriptor_removed", not descriptor.exists(), "")
-        for pr in owned_procs: pr.poll()  # reap zombies before liveness proof
-        alive = [pid for pid in owned_pids if _alive(pid)]
-        check("stop.no_owned_survivors", len(alive) == 0, {"alive": alive})
+        natural = REAPER.drain(cap(8))
+        check("stop.no_owned_survivors", natural, "" if natural else describe_children())
     except subprocess.TimeoutExpired as exc:
         outcome = "fail"
         error = "timeout:" + type(exc).__name__
@@ -1052,10 +898,7 @@ def main():
 
 def write_wrapper(root):
     """Executable wrapper: records exact parent/descendant identity, then
-    waits on the public `splash-man pi` child and forwards its exit code.
-    The journey tracks the wrapper Popen; the splash-man child and any
-    detached daemon it spawns are verified via /proc, never trusted from
-    a descriptor PID alone."""
+    waits on the public `splash-man pi` child and forwards its exit code."""
     path = root / "wrapper.py"
     path.write_text(
         "import json, os, signal, subprocess, sys, time\n"
@@ -1079,18 +922,6 @@ def read_wrapper_record(path):
     except Exception:
         return {}
 
-def daemon_identity_ok(pid, splash_man):
-    """Verify a descriptor PID is really this run's detached __serve daemon:
-    ps command line contains __serve and resolves to our splash-man binary,
-    and it is not one of the journey's own tracked wrapper/PTY pids."""
-    if not pid or pid in owned_pids:
-        return False
-    try:
-        rc, out, _ = run(["ps", "-o", "command=", "-p", str(pid)], {"PATH": os.environ.get("PATH", "")}, timeout=3)
-        return rc == 0 and "__serve" in out and os.path.realpath(out.split()[0]) == os.path.realpath(splash_man)
-    except Exception:
-        return False
-
 def spawn_public_pi(wrapper, splash_man, env, work, record_name, extra=()):
     master, proc = pty_spawn([sys.executable, wrapper, str(RUN_ROOT / record_name), "--", splash_man, "pi", "--thinking", "off", "--no-approve", *extra], env, str(work))
     return master, proc
@@ -1113,6 +944,7 @@ def manager_state(descriptor):
 
 
 ANSI_RE = __import__("re").compile(rb"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
+PI_READY = b"(auto)"  # footer context gauge, drawn once the session is up
 
 
 def save_capture(path, data):

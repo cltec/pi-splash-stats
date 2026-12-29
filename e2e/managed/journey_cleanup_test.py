@@ -1,208 +1,207 @@
-import json, os, socket, subprocess, sys, tempfile, unittest
-from pathlib import Path
+"""Cleanup proof regressions: only a kernel ECHILD result means "gone"."""
+import os
+import signal
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
 sys.path.insert(0, os.path.dirname(__file__))
 import journey
+import reaper
 
-GO_STUB = r"""
-package main
-import ("fmt";"net";"os";"os/signal";"strconv";"syscall";"time")
-func env(k string) string { return os.Getenv(k) }
-func main() {
- if len(os.Args) < 2 { return }
- switch os.Args[1] {
- case "__serve":
-  ch := make(chan os.Signal, 1); signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
-  go func(){ <-ch; os.Remove(env("FAKE_DESC")); os.Exit(0) }()
-  ln, err := net.Listen("tcp", "127.0.0.1:"+env("FAKE_PORT")); if err != nil { panic(err) }
-  for { c, err := ln.Accept(); if err != nil { return }; c.Close() }
- case "stop":
-  n, _ := strconv.Atoi(read(env("FAKE_COUNTER"))); n++
-  os.WriteFile(env("FAKE_COUNTER"), []byte(strconv.Itoa(n)), 0o644)
-  ok := n >= atoi(env("FAKE_STOP_OK_ON"), 999)
-  if ok { os.Remove(env("FAKE_DESC")) }
-  fmt.Println("stopping"); if !ok { os.Exit(1) }
- case "status":
-  c, err := net.DialTimeout("tcp", "127.0.0.1:"+env("FAKE_PORT"), 300*time.Millisecond)
-  if err != nil { fmt.Println("phase: stopped"); return }
-  c.Close(); fmt.Println("phase: running")
- }
-}
-func atoi(s string, d int) int { n, err := strconv.Atoi(s); if err != nil { return d }; return n }
-func read(f string) string { b, _ := os.ReadFile(f); return string(b) }
+
+class FakeKernel:
+    """Injected waitpid/child-list/kill/clock. `children` stay alive until a
+    signal listed in `dies_on` reaches them; exited ones are reaped once."""
+
+    def __init__(self, children=(), dies_on=(signal.SIGTERM, signal.SIGKILL), hidden=()):
+        self.live = list(children)
+        self.hidden = list(hidden)   # descendants not (yet) in the child list
+        self.zombies = []
+        self.dies_on = dies_on
+        self.signals = []
+        self.now = 0.0
+
+    def waitpid(self, pid, options):
+        assert (pid, options) == (-1, os.WNOHANG)
+        if self.zombies:
+            return self.zombies.pop(0), 0
+        if not self.live and not self.hidden:
+            raise ChildProcessError()
+        return 0, 0
+
+    def children(self):
+        return list(self.live)
+
+    def kill(self, pid, sig):
+        self.signals.append((pid, sig))
+        if pid in self.live and sig in self.dies_on:
+            self.live.remove(pid)
+            self.zombies.append(pid)
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def reaper(self, **override):
+        parts = dict(waitpid=self.waitpid, children=self.children, kill=self.kill,
+                     clock=self.clock, sleep=self.sleep)
+        parts.update(override)
+        return reaper.Reaper(**parts)
+
+
+def _boom(*_args):
+    raise OSError("boom")
+
+
+class DrainTest(unittest.TestCase):
+    def test_echild_is_gone(self):
+        kernel = FakeKernel()
+        self.assertTrue(kernel.reaper().drain(1))
+
+    def test_exited_children_are_reaped_until_echild(self):
+        kernel = FakeKernel()
+        kernel.zombies = [11, 12]
+        self.assertTrue(kernel.reaper().drain(1))
+        self.assertEqual(kernel.zombies, [])
+
+    def test_leftover_child_at_deadline_is_not_gone_and_not_signalled(self):
+        kernel = FakeKernel(children=[11])
+        self.assertFalse(kernel.reaper().drain(1))
+        self.assertGreaterEqual(kernel.now, 1)
+        self.assertEqual(kernel.signals, [])
+
+    def test_endless_reaping_still_times_out(self):
+        kernel = FakeKernel()
+
+        def waitpid(_pid, _options):
+            kernel.now += 0.5
+            return 11, 0
+        self.assertFalse(kernel.reaper(waitpid=waitpid).drain(1))
+
+    def test_unknown_result_is_not_gone(self):
+        self.assertFalse(FakeKernel().reaper(waitpid=lambda *_: None).drain(1))
+
+    def test_exception_is_not_gone(self):
+        self.assertFalse(FakeKernel().reaper(waitpid=_boom).drain(1))
+
+
+class RecoverTest(unittest.TestCase):
+    def test_signals_only_listed_children(self):
+        kernel = FakeKernel(children=[11, 12])
+        self.assertTrue(kernel.reaper().recover(5))
+        self.assertEqual(sorted(kernel.signals), [(11, signal.SIGTERM), (12, signal.SIGTERM)])
+
+    def test_escalates_to_kill(self):
+        kernel = FakeKernel(children=[11], dies_on=(signal.SIGKILL,))
+        self.assertTrue(kernel.reaper().recover(5))
+        self.assertEqual(kernel.signals, [(11, signal.SIGTERM), (11, signal.SIGKILL)])
+
+    def test_survivor_at_deadline_is_not_gone(self):
+        kernel = FakeKernel(children=[11], dies_on=())
+        self.assertFalse(kernel.reaper().recover(3))
+
+    def test_unlisted_descendant_is_never_signalled_nor_gone(self):
+        kernel = FakeKernel(children=[11], hidden=[99])
+        self.assertFalse(kernel.reaper().recover(3))
+        self.assertNotIn(99, [pid for pid, _ in kernel.signals])
+
+    def test_unreadable_child_list_signals_nothing_and_is_not_gone(self):
+        kernel = FakeKernel(children=[11])
+        self.assertFalse(kernel.reaper(children=_boom).recover(3))
+        self.assertEqual(kernel.signals, [])
+
+    def test_signal_error_is_not_gone(self):
+        kernel = FakeKernel(children=[11])
+        self.assertFalse(kernel.reaper(kill=_boom).recover(3))
+
+
+class JourneyCleanupTest(unittest.TestCase):
+    def setUp(self):
+        journey.COLD_NAMESPACES.clear()
+        journey.CLEANUP.clear()
+        journey.checks.clear()
+        journey.owned_masters.clear()
+        stopped = subprocess.CompletedProcess([], 0, "", "")
+        for patcher in (mock.patch.object(journey.subprocess, "run", return_value=stopped),
+                        mock.patch("builtins.print")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.entry = {"name": "cold-same", "env": {}, "work": "/", "desc": "/nonexistent"}
+
+    def use(self, kernel):
+        patcher = mock.patch.object(journey, "REAPER", kernel.reaper())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_cleanup_passes_when_everything_reaped_without_signals(self):
+        kernel = FakeKernel()
+        self.use(kernel)
+        self.assertTrue(journey.cleanup_cold_namespace(self.entry, "splash-man"))
+        self.assertEqual(kernel.signals, [])
+
+    def test_forced_recovery_never_converts_a_failed_stop_into_a_pass(self):
+        kernel = FakeKernel(children=[11])
+        self.use(kernel)
+        self.assertFalse(journey.cleanup_cold_namespace(self.entry, "splash-man"))
+        self.assertEqual(kernel.signals, [(11, signal.SIGTERM)])
+        self.assertFalse(journey.CLEANUP["cold:cold-same"]["natural"])
+        self.assertTrue(journey.CLEANUP["cold:cold-same"]["recovered"])
+
+    def test_teardown_fails_the_run_when_a_child_is_left(self):
+        self.use(FakeKernel(children=[11]))
+        journey.teardown("splash-man", {}, "/")
+        self.assertEqual([(c["name"], c["pass"]) for c in journey.checks],
+                         [("cleanup.all_descendants_reaped", False)])
+
+    def test_teardown_passes_only_on_echild(self):
+        self.use(FakeKernel())
+        journey.teardown("splash-man", {}, "/")
+        self.assertEqual([(c["name"], c["pass"]) for c in journey.checks],
+                         [("cleanup.all_descendants_reaped", True)])
+
+
+class PlatformTest(unittest.TestCase):
+    def test_non_linux_is_refused_with_act_guidance(self):
+        with mock.patch.object(reaper.sys, "platform", "darwin"):
+            with self.assertRaisesRegex(RuntimeError, "act -j managed"):
+                reaper.become_subreaper()
+
+
+# Runs in its own interpreter so the test runner never becomes a subreaper.
+ORPHAN_PROBE = r"""
+import os, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import reaper
+reaper.become_subreaper()
+# The launcher starts a setsid orphan, prints its PID and exits.
+launcher = subprocess.run([sys.executable, "-c",
+    "import subprocess;print(subprocess.Popen(['sleep','30'],start_new_session=True,"
+    "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).pid)"], capture_output=True, text=True, check=True)
+orphan = int(launcher.stdout)
+kernel = reaper.Reaper()
+print("adopted", orphan in reaper.child_pids())
+print("drain_while_alive", kernel.drain(0.2))
+print("recovered", kernel.recover(5))
+try:
+    os.waitpid(-1, os.WNOHANG)
+    print("echild False")
+except ChildProcessError:
+    print("echild True")
 """
 
 
-class ColdCleanupTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        d = Path(tempfile.mkdtemp(prefix="fake-man-")); cls._stubdir = d
-        (d / "main.go").write_text(GO_STUB.strip())
-        (d / "go.mod").write_text("module fakeman\n\ngo 1.22\n")
-        r = subprocess.run(["go", "build", "-o", str(d / "fake-man"), "."], cwd=str(d),
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode != 0: raise AssertionError("go stub build failed: " + r.stderr[:200])
-    @classmethod
-    def tearDownClass(cls):
-        import shutil; shutil.rmtree(cls._stubdir, ignore_errors=True)
-    def setUp(self):
-        journey.COLD_NAMESPACES.clear(); journey.CLEANUP.clear()
-        self.tmp = tempfile.TemporaryDirectory(); d = Path(self.tmp.name)
-        self.man = Path(self.__class__._stubdir) / "fake-man"
-        self.counter = d / "counter"; self.counter.write_text("0")
-        self.desc = d / "desc.json"
-        self.env = {"PATH": os.environ["PATH"], "FAKE_PORT": "0", "FAKE_COUNTER": str(self.counter), "FAKE_DESC": str(self.desc)}
-        # Pick a free port, then use it for the fake daemon.
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
-        self.env["FAKE_PORT"] = str(self.port)
+class LinuxOrphanTest(unittest.TestCase):
+    def test_setsid_orphan_is_adopted_and_reaped_to_echild(self):
+        r = subprocess.run([sys.executable, "-B", "-c", ORPHAN_PROBE, os.path.dirname(os.path.abspath(__file__))],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split("\n")[:-1],
+                         ["adopted True", "drain_while_alive False", "recovered True", "echild True"])
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def _entry(self, origin=None):
-        return {"name": "cold-same", "env": dict(self.env), "work": self.tmp.name,
-                "desc": str(self.desc), "wrapper_records": [], "origin": origin, "daemon_identity": None}
-
-    def _start_daemon(self):
-        # Launcher-like parent shell holding a real __serve daemon child.
-        p = subprocess.Popen(["sh", "-c", f'"{self.man}" __serve & wait'], env=self.env, start_new_session=True, cwd=self.tmp.name)
-        def _reap(p=p):
-            # Owned process group only (pgid == shell pid); never descriptor/user PIDs.
-            try: os.killpg(p.pid, 9)
-            except Exception: pass
-            try: p.wait(timeout=3)
-            except Exception: pass
-        self.addCleanup(_reap)
-        # Deterministic: only return once the daemon is actually bound, so
-        # `phase: stopped` can never be a pre-bind race.
-        for _ in range(50):
-            if journey.port_open(self.port): return p
-            import time; time.sleep(0.1)
-        raise AssertionError("fake daemon did not bind")
-
-    def test_failed_stop_forced_via_identity_captured_while_live(self):
-        self.desc.write_text(json.dumps({"origin": f"http://127.0.0.1:{self.port}", "pid": 9999}))
-        parent = self._start_daemon()
-        try:
-            entry = self._entry()
-            for _ in range(40):
-                journey._capture_daemon_identity(entry, str(self.man))
-                if entry.get("daemon_identity"): break
-                import time; time.sleep(0.1)
-            self.assertIn("daemon_identity", entry)
-            self.assertNotEqual(entry["daemon_identity"]["pid"], 9999)
-            self.assertEqual(entry["origin"], f"http://127.0.0.1:{self.port}")
-            signaled = []
-            def do_signal(pid, s):
-                signaled.append(pid); os.kill(pid, s)
-            result = journey.cleanup_cold_namespace(entry, str(self.man), signal_fn=do_signal)
-            self.assertTrue(result)
-            self.assertEqual(signaled, [entry["daemon_identity"]["pid"]])
-            self.assertTrue(journey.CLEANUP["cold:cold-same"]["verified_gone"])
-        finally:
-            if parent.poll() is None: parent.kill(); parent.wait(timeout=3)
-
-    def test_early_launcher_exit_no_parent_no_descriptor(self):
-        import time
-        def free_port():
-            with socket.socket() as _s: _s.bind(("127.0.0.1", 0)); return _s.getsockname()[1]
-        other = Path(self.tmp.name) / "sibling"; other.mkdir()
-        sib_env = dict(self.env); sib_env["FAKE_PORT"] = str(free_port())
-        sibling = subprocess.Popen([str(self.man), "__serve"], env=sib_env,
-                                   start_new_session=True, cwd=str(other))
-        self.addCleanup(lambda: (sibling.terminate(), sibling.wait(timeout=3)))
-        entry = self._entry()  # origin None, no _live_roots, no daemon_identity
-        entry["env"] = dict(self.env); entry["env"]["FAKE_STOP_OK_ON"] = "999"
-        def _kill_owned():
-            for _ in range(10):
-                ident = journey._find_owned_daemon(entry, str(self.man))
-                if not ident: return
-                try: os.kill(ident["pid"], 9)
-                except OSError: return
-                time.sleep(0.1)
-        self.addCleanup(_kill_owned)  # registered before any assertion below
-        launcher = subprocess.Popen(["sh", "-c", f'"{self.man}" __serve & exit'],
-                                     env=self.env, start_new_session=True, cwd=self.tmp.name)
-        self.addCleanup(lambda: launcher.poll() is None and (launcher.kill(), launcher.wait(timeout=3)))
-        self.assertEqual(launcher.wait(timeout=5), 0)  # launcher gone before cleanup
-        self.assertFalse(self.desc.exists())
-        signaled = []
-        def do_signal(pid, s):
-            signaled.append(pid); os.kill(pid, s)
-        self.assertTrue(journey.cleanup_cold_namespace(entry, str(self.man), signal_fn=do_signal))
-        self.assertEqual(len(signaled), 1)
-        self.assertNotEqual(signaled[0], sibling.pid)
-        self.assertIsNone(sibling.poll())  # foreign/sibling untouched
-        self.assertTrue(journey.CLEANUP["cold:cold-same"]["verified_gone"])
-        self.assertIsNone(journey._find_owned_daemon(entry, str(self.man)))
-
-    def test_failed_scan_cannot_authorize_cleanup(self):
-        entry = self._entry(); entry["env"]["FAKE_STOP_OK_ON"] = "999"
-        orig = journey._ps_rows
-        def boom():
-            raise journey._ScanUnknown("ps failed")
-        journey._ps_rows = boom
-        self.addCleanup(setattr, journey, "_ps_rows", orig)
-        signaled = []
-        self.assertFalse(journey.cleanup_cold_namespace(entry, str(self.man),
-            signal_fn=lambda pid, sig: signaled.append(pid)))
-        self.assertEqual(signaled, [])
-        self.assertFalse(entry.get("_cleaned"))
-        self.assertFalse(journey.CLEANUP["cold:cold-same"]["verified_gone"])
-
-    def test_unknown_cwd_cannot_authorize_cleanup(self):
-        import time
-        parent = self._start_daemon()
-        try:
-            entry = self._entry(f"http://127.0.0.1:{self.port}")
-            for _ in range(40):
-                journey._capture_daemon_identity(entry, str(self.man))
-                if entry.get("daemon_identity"): break
-                time.sleep(0.1)
-            self.assertIn("daemon_identity", entry)
-            orig = journey._proc_cwd
-            journey._proc_cwd = lambda pid: None
-            self.addCleanup(setattr, journey, "_proc_cwd", orig)
-            with self.assertRaises(journey._ScanUnknown):
-                journey._find_owned_daemon(entry, str(self.man))
-            signaled = []
-            self.assertFalse(journey.cleanup_cold_namespace(entry, str(self.man),
-                signal_fn=lambda pid, sig: signaled.append(pid)))
-            self.assertEqual(signaled, [])
-            self.assertFalse(entry.get("_cleaned"))
-        finally:
-            if parent.poll() is None: parent.kill(); parent.wait(timeout=3)
-
-    def test_unknown_origin_not_proven_by_descriptor_absence(self):
-        entry = self._entry(origin=None)  # descriptor absent, status would say stopped
-        self.assertFalse(journey.cleanup_cold_namespace(entry, str(self.man)))
-        self.assertFalse(journey.CLEANUP["cold:cold-same"]["verified_gone"])
-        # Retry allowed (not _cleaned): second call attempts again.
-        self.assertFalse(journey.cleanup_cold_namespace(entry, str(self.man)))
-
-    def test_stale_identity_never_signaled(self):
-        parent = self._start_daemon()
-        try:
-            entry = self._entry(f"http://127.0.0.1:{self.port}")
-            for _ in range(40):
-                journey._capture_daemon_identity(entry, str(self.man))
-                if entry.get("daemon_identity"): break
-                import time; time.sleep(0.1)
-            entry["daemon_identity"]["birth"] = "1970-01-01 00:00:00"  # identity changed
-            self.assertFalse(journey._identity_still_valid(entry, str(self.man)))
-            signaled = []
-            result = journey.cleanup_cold_namespace(
-                entry, str(self.man), signal_fn=lambda pid, s: signaled.append(pid))
-            self.assertFalse(result); self.assertEqual(signaled, [])
-        finally:
-            if parent.poll() is None: parent.kill(); parent.wait(timeout=3)
-
-    def test_stop_retry_reaches_verified_without_forcing(self):
-        self.env["FAKE_STOP_OK_ON"] = "2"  # first stop fails, retry succeeds
-        self.desc.write_text(json.dumps({"origin": f"http://127.0.0.1:{self.port}"}))
-        entry = self._entry(f"http://127.0.0.1:{self.port}")
-        self.assertTrue(journey.cleanup_cold_namespace(entry, str(self.man)))
-        self.assertEqual(journey.CLEANUP["cold:cold-same"]["stop_rc"], 0)
 
 if __name__ == "__main__":
     unittest.main()
