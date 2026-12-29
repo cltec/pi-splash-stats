@@ -18,6 +18,12 @@ This repository follows [Keep a Changelog](https://keepachangelog.com/) for entr
   a freshly built manager, and real llama-swap v286 with a synthetic Splash child at the server
   boundary (fixture mode replaces only the Splash server child; it is not GPU qualification).
 
+### Fixed
+
+- Managed chat and summaries send credentials only on the verified loopback connection.
+  The manager rechecks the live model before forwarding and declines to stop when native
+  idle status cannot be verified.
+
 ## [0.4.1]
 
 ### Fixed

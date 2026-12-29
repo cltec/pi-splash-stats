@@ -242,6 +242,72 @@ def pty_read(master, deadline, until=None, quiet_ms=1500):
     return bytes(buf)
 
 
+def drain_contenders_parallel(procs, masters, end):
+    """Drain every contender's PTY interleaved until all exit.
+
+    Sequential draining loses the loser's stderr: a PTY discards unread
+    buffered output once its slave closes on process exit, so reading the
+    winner first (or returning b'' for an already-exited loser) destroys
+    the 'config mismatch' evidence. Interleaving reads keeps both buffers
+    drained. Returns (outs, exited_before_drain) in input order; the latter
+    records whether each process had already exited at the first pass."""
+    outs = [bytearray() for _ in procs]
+    exited_before = [p.poll() is not None for p in procs]
+    idle_since = time.monotonic()
+    while time.monotonic() < end:
+        ready, _, _ = select.select(masters, [], [], 0.1)
+        for m in ready:
+            try:
+                chunk = os.read(m, 65536)
+            except OSError:
+                continue
+            if chunk:
+                outs[masters.index(m)].extend(chunk)
+                idle_since = time.monotonic()
+        # Stop once a contender has exited and its PTY is quiet: the
+        # winner may still be running in Pi and is quit by the caller.
+        if any(p.poll() is not None for p in procs) and time.monotonic() - idle_since > 0.2:
+            break
+    return [bytes(o) for o in outs], exited_before
+
+
+def read_until_exit(proc, master, end):
+    """Drain PTY until proc exits naturally or `end`; never signals."""
+    buf = bytearray()
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            break
+        r, _, _ = select.select([master], [], [], 0.2)
+        if r:
+            try: chunk = os.read(master, 65536)
+            except OSError: break
+            if not chunk: break
+            buf.extend(chunk)
+    # drain any trailing output without blocking long
+    while True:
+        r, _, _ = select.select([master], [], [], 0.2)
+        if not r: break
+        try: chunk = os.read(master, 65536)
+        except OSError: break
+        if not chunk: break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def compaction_transcript_proof(agent):
+    """Sanitized Boolean: isolated Pi transcript has a compaction entry with a non-empty summary."""
+    try:
+        for p in sorted(Path(agent).rglob('*.jsonl'), key=lambda q: q.stat().st_mtime, reverse=True):
+            for line in p.read_text(errors='replace').splitlines():
+                try: e = json.loads(line)
+                except Exception: continue
+                if isinstance(e, dict) and e.get('type') == 'compaction' and isinstance(e.get('summary'), str) and e['summary'].strip():
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _drain_until(proc, master, end, sink, quiet_s=0.7):
     """Read/drain the PTY while waiting for exit. NEVER blocks on an unread
     PTY: a full terminal buffer would deadlock the child on write. Returns the
@@ -361,6 +427,137 @@ def write_evidence(outcome, error=None, redactions=()):
     print("evidence: " + str(path), flush=True)
 
 
+def _cold_write_config(path, model_id, record, port):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        'apiKeys:\n  - "${env.SPLASH_MAN_UPSTREAM_KEY}"\ncaptureBuffer: 0\nhealthCheckTimeout: 15\nstartPort: %d\nmodels:\n  planner:\n    cmd: python3 %s ${PORT} --model-id %s --record %s --pace-ms 120\n    checkEndpoint: /ready\n    metadata:\n      splash_model_id: %s\n' % (port, FIXTURE, model_id, record, model_id))
+
+def _cold_stop_natural(splash_man, env, work, descriptor, origin):
+    try:
+        rc, _, _ = run([splash_man, 'stop'], env, str(work), timeout=cap(10))
+    except Exception:
+        rc = -1
+    gone = False
+    end = min(time.monotonic() + cap(8), DEADLINE)
+    while time.monotonic() < end:
+        try:
+            rc2, out2, _ = run([splash_man, 'status'], env, str(work), timeout=cap(3))
+        except Exception:
+            rc2, out2 = -1, ''
+        if rc2 == 0 and 'phase: stopped' in out2 and not descriptor.exists() and origin and not port_open(int(origin.rsplit(':', 1)[1])):
+            gone = True
+            break
+        time.sleep(0.2)
+    return rc, gone
+
+def cold_contention(splash_man, package_dir):
+    """Genuine concurrent COLD contenders via public `splash-man pi` on a
+    shared scratch HOME, synchronized by a barrier file before discovery.
+    Same-config pair must yield one instance; differing-config pair must
+    yield one winner and one natural code=1 mismatch rejection."""
+    def scratch(name, model_id):
+        base = RUN_ROOT / name
+        home, agent, work = base / 'home', base / 'agent', base / 'work'
+        for d in (home, agent, work):
+            d.mkdir(parents=True, exist_ok=True)
+        e = base_env(str(home), str(agent), str(base))
+        e['PATH'] = os.path.pathsep.join([
+            str(Path(os.environ.get('LLAMA_SWAP_BIN') or str(DEFAULT_SWAP)).parent),
+            str(Path(os.environ.get('PI_BIN') or str(DEFAULT_PI)).parent), e['PATH']])
+        cfg = home / '.pi' / 'agent' / 'splash' / 'llama-swap.yaml'
+        _cold_write_config(cfg, model_id, str(base / 'requests.jsonl'), 20000 + (os.getpid() % 20000))
+        (agent / 'settings.json').write_text(json.dumps({
+            'packages': [str(package_dir)],
+            'compaction': {'enabled': True, 'keepRecentTokens': 10, 'reserveTokens': 10}}))
+        return base, e, work, home / '.pi' / 'agent' / 'splash' / 'descriptor.json'
+    def launch_pair(base, envs):
+        wrapper = write_wrapper(base)
+        barrier = base / 'barrier'
+        masters, procs = [], []
+        for i, e in enumerate(envs):
+            ee = dict(e)
+            ee['WRAPPER_BARRIER'] = str(barrier)
+            m, p = spawn_public_pi(wrapper, splash_man, ee, str(base / 'work'),
+                                   'cold-%s-%d.json' % (base.name, i))
+            masters.append(m)
+            procs.append(p)
+        barrier.write_text('go')
+        return masters, procs
+    def close_masters(masters):
+        for m in masters:
+            try:
+                os.close(m)
+            except OSError:
+                pass
+            try:
+                owned_masters.remove(m)
+            except ValueError:
+                pass
+    # Same-config cold pair: one instance, both exit 0.
+    base, env, work, desc = scratch('cold-same', 'splash-fixture-planner')
+    masters, procs = launch_pair(base, [env, env])
+    pty_read(masters[0], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+    inst = None
+    if desc.exists():
+        try:
+            inst = json.loads(desc.read_text()).get('instanceId')
+        except Exception:
+            inst = None
+    pty_read(masters[1], min(time.monotonic() + cap(15), DEADLINE), quiet_ms=2000)
+    rc1 = exit_pi(procs[0], masters[0], cap(10), bytearray())
+    rc2 = exit_pi(procs[1], masters[1], cap(10), bytearray())
+    close_masters(masters)
+    inst_after = json.loads(desc.read_text()).get('instanceId') if desc.exists() else None
+    origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
+    check('cold_same_config_single_instance', bool(inst) and inst == inst_after and rc1 == 0 and rc2 == 0,
+          {'inst': inst, 'inst_after': inst_after, 'rc1': rc1, 'rc2': rc2})
+    rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
+    check('cold_same_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
+    # Differing-config cold pair: exactly one winner, one natural mismatch.
+    base, env, work, desc = scratch('cold-diff', 'splash-fixture-planner')
+    env_alt = dict(env)
+    alt_cfg = base / 'alt.yaml'
+    _cold_write_config(alt_cfg, 'splash-fixture-other', str(base / 'alt-requests.jsonl'),
+                       20000 + (os.getpid() % 20000) + 1)
+    env_alt['PI_SPLASH_SWAP_CONFIG'] = str(alt_cfg)
+    masters, procs = launch_pair(base, [env, env_alt])
+    # Loser exits naturally; winner stays in Pi until we /quit it. Read the
+    # alt contender first: it must self-exit with code 1 + diagnostic, or the
+    # normal contender if it loses (order-independent).
+    # Drain both contenders interleaved: sequential draining loses the
+    # loser's stderr (PTY buffer is discarded when its slave closes).
+    # Keep outs[0]=contender 1, outs[1]=contender 0 as below.
+    outs, exited_before = drain_contenders_parallel([procs[1], procs[0]], [masters[1], masters[0]], min(time.monotonic() + cap(15), DEADLINE))
+    # Any still-running contender is the winner: boot-drain then /quit it.
+    winner_rc = None
+    for idx in (0, 1):
+        if procs[idx].poll() is None:
+            pty_read(masters[idx], min(time.monotonic() + cap(10), DEADLINE), quiet_ms=1500)
+            winner_rc = exit_pi(procs[idx], masters[idx], cap(10), bytearray())
+    close_masters(masters)
+    rcs = [procs[0].returncode, procs[1].returncode]
+    # outs[0] is contender 1 (alt), outs[1] contender 0; winner output drained separately.
+    # outs[0]=contender 1, outs[1]=contender 0. Sanitized classification
+    # only (codes, booleans, byte counts, exit timing): never raw output.
+    per_contender = []
+    for i in (0, 1):
+        out = outs[1 - i]
+        per_contender.append({'rc': rcs[i], 'bytes': len(out),
+            'has_mismatch': b'config mismatch' in out.lower(),
+            'exited_before_drain': exited_before[1 - i]})
+    loser_ok = any(c['rc'] == 1 and c['has_mismatch'] for c in per_contender)
+    classification = ('loser_mismatch_ok' if loser_ok else
+        'loser_diagnostic_missing' if any(c['rc'] == 1 for c in per_contender) else
+        'loser_exit_code_not_1')
+    inst_after = json.loads(desc.read_text()).get('instanceId') if desc.exists() else None
+    check('cold_diff_config_single_winner', sorted([r for r in rcs if r is not None]) == [0, 1] and loser_ok and bool(inst_after),
+          {'rcs': rcs, 'loser_mismatch': loser_ok, 'classification': classification,
+           'contenders': per_contender, 'inst': inst_after})
+    origin = json.loads(desc.read_text()).get('origin') if desc.exists() else None
+    rc_stop, gone = _cold_stop_natural(splash_man, env, work, desc, origin)
+    check('cold_diff_config_natural_stop', rc_stop == 0 and gone, {'rc': rc_stop, 'gone': gone})
+
+
 def main():
     global DEADLINE, RUN_ORIGIN, RUN_ROOT
     DEADLINE = time.monotonic() + BUDGET
@@ -453,6 +650,7 @@ def main():
     error = None
     deliberate_fail = os.environ.get("SPLASH_JOURNEY_DELIBERATE_FAIL") == "1"
     try:
+        cold_contention(splash_man, package_dir)
         # --- COLD public launch: no prestart, no __serve. Wrapper records
         # exact wrapper->splash-man parent/child identity; splash-man pi
         # itself spawns the detached daemon. -------------------------------
@@ -503,6 +701,8 @@ def main():
         check("launch1.no_forwarded_auth_to_child", bool(chats) and all(not r.get("has_authorization") for r in chats),
               "the Splash child receives no manager/upstream credential (v286 disablePassthroughAuth)")
         summary_chats = [r for r in requests[raw_before_compact:] if r.get("path") == "/v1/chat/completions"]
+        check("summary.compaction_completed", bool(summary_chats) and compaction_transcript_proof(agent),
+              {"new_chats": len(summary_chats), "transcript_compaction_with_summary": compaction_transcript_proof(agent)})
         # The fingerprint gate consumes the header before ProxyChat forwards
         # the payload, so the Splash child never sees it; proof is at the
         # manager: only gated (correct-fingerprint) requests bump revision
@@ -579,39 +779,54 @@ def main():
         envB["PI_SPLASH_SWAP_CONFIG"] = str(rootB / "alt.yaml")
         (rootB / "alt.yaml").write_text(
             "apiKeys:\n  - \"${env.SPLASH_MAN_UPSTREAM_KEY}\"\nstartPort: %d\nmodels:\n  other:\n    cmd: python3 %s ${PORT} --model-id splash-fixture-other --record %s --pace-ms 120\n    checkEndpoint: /ready\n    metadata:\n      splash_model_id: splash-fixture-other\n" % (20000 + (os.getpid() % 20000) + 1, FIXTURE, rootB / "alt-requests.jsonl"))
+        # Both contenders name a config DIFFERENT from the running manager:
+        # each must exit NATURALLY with code 1 and an actual mismatch
+        # diagnostic. No termination/kill here: a forced kill must never
+        # count as a pass. A still-running contender after the bound FAILS.
         mC, pC = spawn_public_pi(wrapper, splash_man, envB, str(work), "conc-c.json")
         mD, pD = spawn_public_pi(wrapper, splash_man, envB, str(work), "conc-d.json")
-        outC = pty_read(mC, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=1500)
-        outD = pty_read(mD, min(time.monotonic() + cap(15), DEADLINE), quiet_ms=1500)
-        endC = min(time.monotonic() + 5, DEADLINE)
-        while time.monotonic() < endC and pC.poll() is None and pD.poll() is None: time.sleep(0.1)
-        for m, pr in ((mC, pC), (mD, pD)):
-            if pr.poll() is None:
-                pr.terminate()
-                try: pr.wait(timeout=3)
-                except Exception:
-                    pr.kill(); pr.wait(timeout=3)
+        outC = read_until_exit(pC, mC, min(time.monotonic() + cap(15), DEADLINE))
+        outD = read_until_exit(pD, mD, min(time.monotonic() + cap(15), DEADLINE))
+        for m in (mC, mD):
             try: os.close(m)
             except OSError: pass
             try: owned_masters.remove(m)
             except ValueError: pass
-        check("concurrent_diffconfig_loser_fails", pC.returncode not in (0, None) and pD.returncode not in (0, None),
-              {"rcC": pC.returncode, "rcD": pD.returncode, "outC": outC[-120:].decode('utf-8','replace'), "outD": outD[-120:].decode('utf-8','replace')})
+        for pr in (pC, pD): pr.poll()  # reap any exited contender before reading returncode
+        def _mismatch_ok(pr, out):
+            return pr.returncode == 1 and b"config mismatch" in out.lower()
+        check("concurrent_diffconfig_loser_fails", _mismatch_ok(pC, outC) and _mismatch_ok(pD, outD),
+              {"rcC": pC.returncode, "rcD": pD.returncode,
+               "mismatchC": b"config mismatch" in outC.lower(), "mismatchD": b"config mismatch" in outD.lower()})
+        inst_after = json.loads(descriptor.read_text()).get("instanceId") if descriptor.exists() else None
+        check("concurrent_diffconfig_no_dual_manager", inst_after == inst1,
+              {"inst_before": inst1, "inst_after": inst_after})
 
         # --- explicit stop: authenticated, ownership-verified --------------
         rc_stop, out_stop, err_stop = run([splash_man, "stop"], env, str(work), timeout=cap(10))
         check("stop.exits_clean", rc_stop == 0, {"rc": rc_stop, "err": err_stop.strip()[:120]})
-        daemon_gone = False
+        # Self-exit proof only: NO signal to any PID (descriptor PIDs are
+        # never signal authority). Poll public status + descriptor removal
+        # + origin listener gone, with NO retries of `stop` in the assertion.
+        # If the daemon does not exit on its own (EOF), this FAILS and
+        # teardown's owned-child hygiene is the only fallback.
+        gone = False
         end = min(time.monotonic() + cap(8), DEADLINE)
         while time.monotonic() < end:
-            if not _alive(desc_pid): daemon_gone = True; break
-            if daemon_identity_ok(desc_pid, splash_man): _signal(desc_pid, signal.SIGTERM)
+            try:
+                rc_poll, out_poll, _ = run([splash_man, "status"], env, str(work), timeout=cap(3))
+            except subprocess.TimeoutExpired:
+                rc_poll, out_poll = -1, ""
+            if rc_poll == 0 and "phase: stopped" in out_poll and not descriptor.exists() and not port_open(int(RUN_ORIGIN.rsplit(":", 1)[1])):
+                gone = True
+                break
             time.sleep(0.2)
-        check("stop.foreground_daemon_rc0", daemon_gone, {"descriptorPid": desc_pid, "gone": daemon_gone})
+        check("stop.daemon_self_exits", gone, {"origin": RUN_ORIGIN, "status": out_poll.strip()[:80] if 'out_poll' in dir() else ""})
         time.sleep(0.3)
         rc_after, out_after, _ = run([splash_man, "status"], env, str(work), timeout=cap(10))
         check("stop.status_stopped", rc_after == 0 and "phase: stopped" in out_after, out_after.strip()[:80])
         check("stop.descriptor_removed", not descriptor.exists(), "")
+        for pr in owned_procs: pr.poll()  # reap zombies before liveness proof
         alive = [pid for pid in owned_pids if _alive(pid)]
         check("stop.no_owned_survivors", len(alive) == 0, {"alive": alive})
     except subprocess.TimeoutExpired as exc:
@@ -642,8 +857,12 @@ def write_wrapper(root):
     a descriptor PID alone."""
     path = root / "wrapper.py"
     path.write_text(
-        "import json, os, signal, subprocess, sys\n"
+        "import json, os, signal, subprocess, sys, time\n"
         "rec, sep, argv = sys.argv[1], sys.argv[2], sys.argv[3:]\n"
+        "barrier = os.environ.get('WRAPPER_BARRIER')\n"
+        "if barrier:\n"
+        "    end = time.monotonic() + 10\n"
+        "    while not os.path.exists(barrier) and time.monotonic() < end: time.sleep(0.05)\n"
         "child = subprocess.Popen(argv)\n"
         "def fwd(sig, _f):\n"
         "    try: child.send_signal(sig)\n"

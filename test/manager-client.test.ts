@@ -235,12 +235,22 @@ test("provider registration preserves capabilities without exposing the manager 
   // No capabilities => no registration (never static placeholders).
   assert.equal(providerRegistration({ ...d, capabilities: undefined }), null);
   assert.equal(providerRegistration({ ...d, verified: false }), null);
-  const reg2 = providerRegistration({ ...d, capabilities: { contextWindow: 65536, maxTokens: 8192, input: ["text", "image"], reasoning: true, fingerprint: "fp-123" } });
+  const reg2 = providerRegistration({ ...d, capabilities: { contextWindow: 65536, maxTokens: 8192, input: ["text", "image"], reasoning: true, fingerprint: "fp-123", thinkingLevelMap: { off: null, low: "low", high: "high" }, supportsMidConvoSystemMessages: true } });
   const model2 = reg2.models[0];
   assert.equal(model2.contextWindow, 65536);
   assert.equal(model2.maxTokens, 8192);
   assert.deepEqual(model2.input, ["text", "image"]);
   assert.equal(model2.reasoning, true);
+  assert.deepEqual(model2.thinkingLevelMap, { off: null, low: "low", high: "high" });
+  assert.equal(model2.compat.supportsReasoningEffort, true);
+  assert.equal(model2.compat.supportsMidConvoSystemMessages, true);
+  assert.equal(model2.compat.supportsStore, false);
+  assert.equal(model2.compat.supportsDeveloperRole, false);
+  assert.equal(model2.cost.input, 0);
+  assert.equal(model2.cost.cacheWrite, 0);
+  // Non-reasoning model must not carry a thinking map; reasoning without one fails closed.
+  assert.equal(providerRegistration({ ...d, capabilities: { ...CAPS, thinkingLevelMap: { low: "low" } } }), null);
+  assert.equal(providerRegistration({ ...d, capabilities: { ...CAPS, reasoning: true, fingerprint: "fp-123" } }), null);
   assert.equal(model2.headers?.[FINGERPRINT_HEADER], undefined, "only the wire guard sets the fingerprint");
 });
 
@@ -309,17 +319,10 @@ test("managed chat stats render in TUI and stay silent in headless modes", async
     [ORIGIN + "/manager/v1/hello"]: { body: hello },
     [ORIGIN + "/manager/v1/state"]: { body: state },
   });
-  await withEnv({
-    SPLASH_MAN_LAUNCH: launchEnvBody(),
-    SPLASH_MAN_TOKEN: TOKEN,
-    SPLASH_MAN_FETCH_FOR_TEST: "1",
-  }, async () => {
+  await withEnv({ SPLASH_MAN_LAUNCH: launchEnvBody(), SPLASH_MAN_TOKEN: TOKEN }, async () => {
     const pi = makePi();
-    // Injection seam for tests: the extension uses this hook when present.
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = impl as never;
     try {
-      extension(pi.api);
+      extension(pi.api, undefined as never, { managerFetchImpl: impl as never });
       assert.ok(pi.providers.some((p) => p.name === "splash-manager"), "managed provider must be registered");
       const ctx = managedCtx("tui");
       await pi.emit("session_start", { reason: "startup" }, ctx);
@@ -340,9 +343,7 @@ test("managed chat stats render in TUI and stay silent in headless modes", async
       await pi.emit("session_start", { reason: "startup" }, jsonCtx);
       await pi.emit("before_provider_request", { payload: { model: MODEL_ID, messages: [], stream: true } }, jsonCtx);
       assert.equal(jsonCtx.uiCalls.length, 0, "headless JSON mode must produce no UI");
-    } finally {
-      globalThis.fetch = realFetch;
-    }
+    } finally {}
   });
   // Attestation happened over the manager origin only.
   assert.ok(calls.some((c) => c.url === ORIGIN + "/manager/v1/hello"));
@@ -353,70 +354,44 @@ test("failed managed attestation never falls back to direct discovery", async ()
   const failing = async () => ({ ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) });
   await withEnv({ SPLASH_MAN_LAUNCH: launchEnvBody(), SPLASH_MAN_TOKEN: TOKEN }, async () => {
     const pi = makePi();
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = failing as never;
     try {
-      extension(pi.api);
+      extension(pi.api, undefined as never, { managerFetchImpl: failing as never });
       const ctx = managedCtx("tui");
       await pi.emit("session_start", { reason: "startup" }, ctx);
       const result = await pi.emit("before_provider_request", { payload: { model: MODEL_ID, messages: [], stream: true } }, ctx);
       assert.equal(result, undefined, "failed attestation must pass the request through unchanged");
       assert.equal(ctx.uiCalls.length, 0, "no stats UI without attestation");
-    } finally {
-      globalThis.fetch = realFetch;
-    }
+    } finally {}
   });
 });
 
-test("managed SDK fetch authenticates only the exact completion after a fresh credential-free hello", async () => {
-  const route = ORIGIN + "/v1/chat/completions";
-  const calls: Array<{ url: string; auth: string | null; fingerprint: string | null; redirect?: string }> = [];
-  let instanceId = INSTANCE;
-  const original = globalThis.fetch;
-  const socketFetch: typeof fetch = async (input, init) => {
-    const headers = new Headers(init?.headers);
-    calls.push({ url: String(input), auth: headers.get("authorization"), fingerprint: headers.get(FINGERPRINT_HEADER), redirect: init?.redirect });
-    return String(input).endsWith("/hello") ? Response.json({ schema: 1, instanceId }) : new Response("unchanged");
-  };
-  await withEnv({ SPLASH_MAN_LAUNCH: launchEnvBody(), SPLASH_MAN_TOKEN: TOKEN, HTTP_PROXY: undefined, http_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined }, async () => {
-    globalThis.fetch = socketFetch;
+test("managed guard: ordinary fetch passes through and stale guard rejects before network", async () => {
+  const ordinaryCalls: string[] = [];
+  const ordinary = async (input: unknown, _init?: unknown) => { ordinaryCalls.push(String(input)); return new Response("ordinary"); };
+  await withEnv({ SPLASH_MAN_LAUNCH: launchEnvBody(), SPLASH_MAN_TOKEN: TOKEN }, async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ordinary as never;
     try {
       const pi = makePi();
-      extension(pi.api);
-      // Headless initialization has no summary observer or chat statistics hooks.
+      // Manager attestation uses injected fake; the inference guard always uses pinned transport.
+      extension(pi.api, undefined as never, { managerFetchImpl: recordingFetch({}).impl as never });
       const ctx = managedCtx("json");
       await pi.emit("session_start", { reason: "startup" }, ctx);
-      const sdkFetch = globalThis.fetch;
-      const sdkInit = { method: "POST", headers: { authorization: `Bearer ${pi.providers[0].config.apiKey}` }, body: JSON.stringify({ model: MODEL_ID }) };
-      assert.equal(await (await sdkFetch(new URL(route), sdkInit)).text(), "unchanged");
-      assert.deepEqual(calls.splice(0), [
-        { url: ORIGIN + "/manager/v1/hello", auth: null, fingerprint: null, redirect: "error" },
-        { url: route, auth: `Bearer ${TOKEN}`, fingerprint: "fp-abc", redirect: "error" },
-      ]);
-      for (const bad of [route + "?q=1", route + "#", ORIGIN + "/other/chat/completions", "http://127.0.0.1:9444/v1/chat/completions"]) {
-        await assert.rejects(() => sdkFetch(bad, sdkInit));
-      }
-      await assert.rejects(() => sdkFetch(new Request(route, sdkInit)));
-      assert.deepEqual(calls, [], "out-of-scope sentinel requests must never reach the network");
-      const ordinary = { method: "POST", headers: { authorization: "Bearer ordinary" } };
-      await sdkFetch("http://127.0.0.1:9444/v1/chat/completions", ordinary);
-      assert.deepEqual(calls.splice(0), [{ url: "http://127.0.0.1:9444/v1/chat/completions", auth: "Bearer ordinary", fingerprint: null, redirect: undefined }]);
-      // Pi 1.6.0's default HTTP dispatcher honors HTTP_PROXY; never give a
-      // proxy the chance to impersonate the loopback manager or read the bearer.
-      await withEnv({ HTTP_PROXY: "http://127.0.0.1:8080" }, async () => {
-        await assert.rejects(() => sdkFetch(route, sdkInit));
-        assert.deepEqual(calls, [], "no hello or bearer may be sent through a configured proxy");
-      });
-      instanceId = "replacement";
-      await assert.rejects(() => sdkFetch(route, sdkInit));
-      assert.deepEqual(calls.splice(0), [{ url: ORIGIN + "/manager/v1/hello", auth: null, fingerprint: null, redirect: "error" }]);
+      const guard = globalThis.fetch;
+      assert.notEqual(guard, ordinary);
+      // Ordinary (non-managed) request passes through untouched.
+      assert.equal(await (await guard("http://127.0.0.1:9444/v1/chat/completions", { method: "POST", headers: { authorization: "Bearer ordinary" } })).text(), "ordinary");
+      assert.deepEqual(ordinaryCalls, ["http://127.0.0.1:9444/v1/chat/completions"]);
+      // Wrong-origin sentinel request rejects before any network call.
+      const sentinelInit = { method: "POST", headers: { authorization: `Bearer ${pi.providers[0].config.apiKey}` }, body: JSON.stringify({ model: MODEL_ID }) };
+      await assert.rejects(() => guard("http://127.0.0.1:9444/v1/chat/completions", sentinelInit));
+      assert.deepEqual(ordinaryCalls, ["http://127.0.0.1:9444/v1/chat/completions"], "wrong-origin sentinel must not reach ordinary fetch or network");
+      // After disposal, retained guard rejects before network and global fetch is restored.
       await pi.emit("session_shutdown", { reason: "quit" }, ctx);
-      assert.equal(globalThis.fetch, socketFetch);
-      await assert.rejects(() => sdkFetch(route, sdkInit));
-      assert.deepEqual(calls, [], "retained SDK references cannot authenticate after disposal");
-    } finally {
-      globalThis.fetch = original;
-    }
+      assert.equal(globalThis.fetch, ordinary);
+      await assert.rejects(() => guard(ORIGIN + "/v1/chat/completions", sentinelInit));
+      assert.deepEqual(ordinaryCalls, ["http://127.0.0.1:9444/v1/chat/completions"]);
+    } finally { globalThis.fetch = realFetch; }
   });
 });
 
@@ -473,12 +448,13 @@ test("ID collision with a non-manager provider keeps direct discovery, never man
   await withEnv({ SPLASH_MAN_LAUNCH: launchEnvBody(), SPLASH_MAN_TOKEN: TOKEN }, async () => {
     const pi = makePi();
     const realFetch = globalThis.fetch;
+    const managerRec = recordingFetch({});
     try {
+      extension(pi.api, undefined as never, { managerFetchImpl: managerRec.impl as never });
       // Phase 1: the colliding ID resolves through direct discovery to a real
       // Splash backend -> enriched by discovery, never by manager attestation.
       const good = recordingFetch({ [foreignBase + "/models"]: splashIdentity });
       globalThis.fetch = good.impl as never;
-      extension(pi.api);
       let ctx = managedCtx("tui");
       ctx.model = { api: "openai-completions", baseUrl: foreignBase, id: MODEL_ID, provider: "some-other-provider" };
       await pi.emit("session_start", { reason: "startup" }, ctx);
@@ -489,6 +465,7 @@ test("ID collision with a non-manager provider keeps direct discovery, never man
       // unenriched, and still never via the manager.
       const bad = recordingFetch({ [foreignBase + "/models"]: foreignIdentity });
       globalThis.fetch = bad.impl as never;
+      // (guard already installed; manager injection is fixed at load)
       ctx = managedCtx("tui");
       ctx.model = { api: "openai-completions", baseUrl: foreignBase, id: MODEL_ID, provider: "some-other-provider" };
       await pi.emit("session_start", { reason: "startup" }, ctx);
@@ -522,7 +499,7 @@ test("summary attribution uses the actual request URL, not the provider name", a
     const realFetch = globalThis.fetch;
     globalThis.fetch = impl as never;
     try {
-      extension(pi.api);
+      extension(pi.api, undefined as never, { managerFetchImpl: impl as never });
       const ctx = managedCtx("tui");
       await pi.emit("session_start", { reason: "startup" }, ctx);
       await pi.emit("session_before_compact", { reason: "threshold" }, ctx);

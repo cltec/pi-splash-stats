@@ -556,7 +556,15 @@ func (b *Backend) Running(ctx context.Context) ([]RunningEntry, error) {
 			Cmd   string `json:"cmd"`
 		} `json:"running"`
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
+	generic, err := decodeStrictJSON(data, false)
+	if err != nil {
+		return nil, fmt.Errorf("malformed /running response: %w", err)
+	}
+	reencoded, err := json.Marshal(generic)
+	if err != nil {
+		return nil, fmt.Errorf("malformed /running response: %w", err)
+	}
+	if err := json.Unmarshal(reencoded, &doc); err != nil {
 		return nil, fmt.Errorf("malformed /running response: %w", err)
 	}
 	if doc.Running == nil {
@@ -615,16 +623,14 @@ func (b *Backend) NativeDrainState(ctx context.Context) (idle bool, known bool) 
 		// Typed integer decoding with UseNumber: every JSON value stays a
 		// json.Number token, so a quoted count (\"0\"), a fraction, an exponent
 		// (1e-400), a negative, or an overflow all fail the type check / integer
-		// parse below instead of coercing silently to zero.
-		dec := json.NewDecoder(bytes.NewReader(data))
-		dec.UseNumber()
-		var status map[string]any
-		if err := dec.Decode(&status); err != nil {
+		// parse below instead of coercing silently to zero. decodeStrictJSON
+		// also rejects duplicate keys at any depth and trailing bytes.
+		generic, err := decodeStrictJSON(data, true)
+		if err != nil {
 			return false, false
 		}
-		// Require a single complete document: trailing bytes or a concatenated
-		// second value are unknown (fail closed), never silently accepted.
-		if _, err := dec.Token(); err != io.EOF {
+		status, ok := generic.(map[string]any)
+		if !ok {
 			return false, false
 		}
 		if !freshSplashStatus(status) {

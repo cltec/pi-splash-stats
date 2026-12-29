@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"maps"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -301,13 +302,18 @@ func verifiedCapabilities(st StateResponse) map[string]any {
 	for _, m := range st.Models {
 		if st.ReadyModelID != nil && m.ID == *st.ReadyModelID && m.Verified != nil {
 			v := m.Verified
-			return map[string]any{
-				"contextWindow": v.ContextWindow,
-				"input":         append([]string{}, v.Input...),
-				"reasoning":     v.Reasoning,
-				"maxTokens":     v.MaxTokens,
-				"fingerprint":   v.Fingerprint,
+			out := map[string]any{
+				"contextWindow":                  v.ContextWindow,
+				"input":                           append([]string{}, v.Input...),
+				"reasoning":                       v.Reasoning,
+				"maxTokens":                       v.MaxTokens,
+				"fingerprint":                     v.Fingerprint,
+				"supportsMidConvoSystemMessages": v.SupportsMidConvoSystemMessages,
 			}
+			if len(v.ThinkingLevelMap) > 0 {
+				out["thinkingLevelMap"] = maps.Clone(v.ThinkingLevelMap)
+			}
+			return out
 		}
 	}
 	return nil

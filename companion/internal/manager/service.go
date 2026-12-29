@@ -488,11 +488,19 @@ func (s *Service) handler() http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), s.DrainTimeout+5*time.Second)
 		defer cancel()
-		if err := s.Shutdown(ctx); err != nil {
+		// Do not notify onStopped inside Shutdown here: that callback exits
+		// the foreground daemon, which would race (and truncate) the response
+		// this handler still owes the client. Shutdown performs the drain
+		// and graceful server shutdown; notify only after flush below.
+		if err := s.shutdown(ctx, false); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "drain_timeout", err.Error())
 			return
 		}
 		writeJSONResp(w, http.StatusOK, map[string]any{"schema": DescriptorSchema, "phase": PhaseStopped})
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		s.signalStopped()
 	}))
 	mux.HandleFunc("/v1/chat/completions", s.authed(func(w http.ResponseWriter, r *http.Request) {
 		s.serveChat(w, r)
@@ -789,6 +797,21 @@ func (s *Service) firstModelID() string {
 // cancels accepted work: a drain timeout declines the operation and reopens
 // admission.
 func (s *Service) Shutdown(ctx context.Context) error {
+	return s.shutdown(ctx, true)
+}
+
+// signalStopped fires the onStopped callback exactly once.
+func (s *Service) signalStopped() {
+	s.mu.Lock()
+	notify := s.onStopped != nil && !s.stoppedNotified
+	s.stoppedNotified = true
+	s.mu.Unlock()
+	if notify {
+		s.onStopped()
+	}
+}
+
+func (s *Service) shutdown(ctx context.Context, notifyOnSuccess bool) error {
 	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
@@ -877,12 +900,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	}
 	_ = os.Remove(filepath.Join(dir, DescriptorFileName))
 	_ = os.Remove(filepath.Join(dir, ActiveConfigFileName))
-	s.mu.Lock()
-	notify := s.onStopped != nil && !s.stoppedNotified
-	s.stoppedNotified = true
-	s.mu.Unlock()
-	if notify {
-		s.onStopped()
+	if notifyOnSuccess {
+		s.signalStopped()
 	}
 	return nil
 }

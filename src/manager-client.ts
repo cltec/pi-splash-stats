@@ -9,6 +9,7 @@
  */
 
 import { normalizeEndpoint } from "./identity.ts";
+import { pinnedHelloThen } from "./pinned-fetch.ts";
 
 /** Header carrying the verified model fingerprint on managed requests. */
 export const FINGERPRINT_HEADER = "X-Splash-Man-Model-Fingerprint";
@@ -26,6 +27,21 @@ export interface LaunchCapabilities {
   reasoning?: boolean;
   maxTokens?: number;
   fingerprint?: string;
+  thinkingLevelMap?: Record<string, string | null>;
+  supportsMidConvoSystemMessages?: boolean;
+}
+
+const THINKING_LEVEL_KEYS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/** Validate a Pi thinkingLevelMap: known levels only, string or null values, no substitution. */
+function validThinkingLevelMap(value: unknown): Record<string, string | null> | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const out: Record<string, string | null> = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (!THINKING_LEVEL_KEYS.has(key) || (v !== null && typeof v !== "string")) return undefined;
+    out[key] = v;
+  }
+  return out;
 }
 
 export interface LaunchDescriptor {
@@ -95,16 +111,6 @@ export function isLoopbackManagerOrigin(origin: string): boolean {
   return Number.isInteger(port) && port > 0 && port <= 65535;
 }
 
-function proxyWouldRouteLoopback(env: NodeJS.ProcessEnv): boolean {
-  const proxy = env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy;
-  if (!proxy) return false;
-  const bypass = env.NO_PROXY ?? env.no_proxy ?? "";
-  return !bypass.split(",").some((entry) => {
-    const e = entry.trim().toLowerCase();
-    return e === "*" || e === "127.0.0.1" || e === "::1" || e === "[::1]";
-  });
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -137,12 +143,16 @@ export function readLaunchEnv(env: NodeJS.ProcessEnv = process.env): LaunchDescr
   if (isPlainObject(caps)) {
     const ctx = caps.contextWindow;
     const input = caps.input;
+    const thinkingLevelMap = validThinkingLevelMap(caps.thinkingLevelMap);
+    if (caps.thinkingLevelMap !== undefined && thinkingLevelMap === undefined) return null;
     capabilities = {
       contextWindow: typeof ctx === "number" && ctx > 0 ? ctx : undefined,
       input: Array.isArray(input) && input.every((x) => typeof x === "string") ? [...input] : undefined,
       reasoning: caps.reasoning === true,
       maxTokens: typeof caps.maxTokens === "number" && caps.maxTokens > 0 ? caps.maxTokens : undefined,
       fingerprint: typeof caps.fingerprint === "string" && caps.fingerprint !== "" ? caps.fingerprint : undefined,
+      thinkingLevelMap,
+      supportsMidConvoSystemMessages: typeof caps.supportsMidConvoSystemMessages === "boolean" ? caps.supportsMidConvoSystemMessages : undefined,
     };
   }
   return {
@@ -196,6 +206,7 @@ export class ManagerClient {
   private readonly positiveTtlMs: number;
   private readonly negativeTtlMs: number;
   private readonly valid: boolean;
+  private readonly fetchImplInjected: boolean;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, Promise<boolean>>();
 
@@ -204,6 +215,7 @@ export class ManagerClient {
     this.instanceId = typeof options.instanceId === "string" ? options.instanceId : "";
     this.token = typeof options.token === "string" ? options.token : "";
     this.expectedFingerprint = typeof options.fingerprint === "string" ? options.fingerprint : "";
+    this.fetchImplInjected = options.fetchImpl !== undefined;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => (globalThis.fetch as ManagerFetch)(url, init));
     this.deadlineMs = options.deadlineMs ?? 2000;
     this.now = options.now ?? (() => Date.now());
@@ -240,25 +252,41 @@ export class ManagerClient {
     return attempt;
   }
 
+  private stateAttests(state: unknown, modelId: string): boolean {
+    if (!isPlainObject(state)) return false;
+    const models = state.models;
+    if (!Array.isArray(models)) return false;
+    const generation = state.configGeneration;
+    if (typeof generation !== "number") return false;
+    return models.some((entry) =>
+      isPlainObject(entry) && entry.id === modelId && entry.phase === "ready" &&
+      isPlainObject(entry.verified) &&
+      entry.verified.fingerprint === this.expectedFingerprint &&
+      entry.verified.configGeneration === generation);
+  }
+
   private async probe(modelId: string): Promise<boolean> {
+    if (!this.fetchImplInjected) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.deadlineMs);
+      try {
+        const exchange = await pinnedHelloThen(
+          this.origin, this.instanceId,
+          { path: "/manager/v1/state", method: "GET", headers: { authorization: `Bearer ${this.token}`, accept: "application/json" }, bounded: true },
+          controller.signal, this.deadlineMs,
+        );
+        if (exchange.secondJson === null) return false;
+        return this.stateAttests(exchange.secondJson, modelId);
+      } catch { return false; } finally { clearTimeout(timer); }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.deadlineMs);
     try {
       if (!await this.matchesHello(this.fetchImpl, controller.signal)) return false;
       controller.signal.throwIfAborted();
       const state = await this.getJson(this.origin + "/manager/v1/state", this.token, controller.signal);
-      if (!isPlainObject(state)) return false;
-      const models = state.models;
-      if (!Array.isArray(models)) return false;
-      const generation = state.configGeneration;
-      if (typeof generation !== "number") return false;
-      return models.some((entry) =>
-        isPlainObject(entry) && entry.id === modelId && entry.phase === "ready" &&
-        isPlainObject(entry.verified) &&
-        entry.verified.fingerprint === this.expectedFingerprint &&
-        entry.verified.configGeneration === generation);
+      return this.stateAttests(state, modelId);
     } catch {
-      // Fail closed; never surface transport errors (they may carry secrets).
       return false;
     } finally {
       clearTimeout(timer);
@@ -276,8 +304,7 @@ export class ManagerClient {
       if (headers.get("authorization") !== `Bearer ${MANAGED_API_KEY}`) return previous(input, init);
       const url = input instanceof URL ? input.href : input;
       if (lifetime.signal.aborted || !this.valid || !this.token || !this.expectedFingerprint ||
-          url !== route || init?.method !== "POST" || typeof init.body !== "string" ||
-          proxyWouldRouteLoopback(process.env)) throw denied();
+          url !== route || init?.method !== "POST" || typeof init.body !== "string") throw denied();
       let body: unknown;
       try {
         body = JSON.parse(init.body);
@@ -286,20 +313,14 @@ export class ManagerClient {
       }
       if (!isPlainObject(body) || body.model !== modelId) throw denied();
 
-      const signal = AbortSignal.any([
-        lifetime.signal, AbortSignal.timeout(this.deadlineMs), ...(init.signal ? [init.signal] : []),
-      ]);
-      // Cached stats attestation cannot authorize a new connection to a reused port.
-      try {
-        signal.throwIfAborted();
-        if (!await this.matchesHello(previous as ManagerFetch, signal)) throw denied();
-        signal.throwIfAborted();
-      } catch {
-        throw denied();
-      }
-      headers.set("Authorization", "Bearer " + this.token);
-      headers.set(FINGERPRINT_HEADER, this.expectedFingerprint);
-      return previous(route, { ...init, headers, redirect: "error" });
+      // Pinned direct-loopback exchange: one dialed socket, credential-free
+      // hello consumed first, authenticated request reuses it (no redial, no
+      // proxy, no redirect). Handshake deadline never bounds streamed body.
+      const exchange = await pinnedHelloThen(this.origin, this.instanceId,
+        { path: "/v1/chat/completions", method: "POST", headers: { ...Object.fromEntries(headers), Authorization: "Bearer " + this.token, [FINGERPRINT_HEADER]: this.expectedFingerprint }, body: init.body, stream: true },
+        AbortSignal.any([lifetime.signal, ...(init.signal ? [init.signal] : [])]), this.deadlineMs);
+      if (!exchange.response) throw denied();
+      return exchange.response;
     };
     target.fetch = guard;
     return () => {
@@ -354,10 +375,11 @@ export interface ProviderRegistration {
     id: string;
     name: string;
     reasoning: boolean;
+    thinkingLevelMap?: Record<string, string | null>;
     input: string[];
     contextWindow: number;
     maxTokens: number;
-    compat: { supportsStore: boolean; supportsDeveloperRole: boolean; supportsReasoningEffort: boolean };
+    compat: { supportsStore: boolean; supportsDeveloperRole: boolean; supportsReasoningEffort: boolean; supportsMidConvoSystemMessages?: boolean };
     headers?: Record<string, string>;
   }>;
 }
@@ -376,17 +398,25 @@ export function providerRegistration(descriptor: LaunchDescriptor): ProviderRegi
     // provider is not registered and requests pass through unenriched.
     return null;
   }
+  const reasoning = caps.reasoning === true;
+  const thinkingLevelMap = validThinkingLevelMap(caps.thinkingLevelMap);
+  // No fallback substitution: a reasoning model must carry its verified
+  // map; a non-reasoning model must carry none.
+  if (reasoning && (!thinkingLevelMap || Object.keys(thinkingLevelMap).length === 0)) return null;
+  if (!reasoning && thinkingLevelMap && Object.keys(thinkingLevelMap).length > 0) return null;
   const model: ProviderRegistration["models"][number] = {
     id: descriptor.modelId,
     name: descriptor.modelId,
-    reasoning: caps.reasoning === true,
+    reasoning,
+    ...(thinkingLevelMap && Object.keys(thinkingLevelMap).length > 0 ? { thinkingLevelMap } : {}),
     input: [...caps.input],
     contextWindow: caps.contextWindow,
     maxTokens: caps.maxTokens && caps.maxTokens > 0 ? caps.maxTokens : DEFAULT_MAX_TOKENS,
     compat: {
       supportsStore: false,
       supportsDeveloperRole: false,
-      supportsReasoningEffort: false,
+      supportsReasoningEffort: reasoning && Object.values(thinkingLevelMap ?? {}).some((v) => typeof v === "string" && v !== "none"),
+      ...(typeof caps.supportsMidConvoSystemMessages === "boolean" ? { supportsMidConvoSystemMessages: caps.supportsMidConvoSystemMessages } : {}),
     },
     // Local managed backend: zero pricing keeps Pi's model merge total
     // (it reads cost.tiers when an override supplies a partial cost).

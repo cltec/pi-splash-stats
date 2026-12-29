@@ -100,6 +100,69 @@ func TestServiceHelloIsCredentialFree(t *testing.T) {
 	}
 }
 
+type recordingWriter struct {
+	http.ResponseWriter
+	stopped        *bool // live flag set by onStopped
+	stoppedAtWrite *bool // value of *stopped sampled at first write/flush
+	wrote          *bool
+	seen           *bool
+}
+
+func (w *recordingWriter) sample() {
+	if !*w.seen {
+		*w.seen = true
+		*w.stoppedAtWrite = *w.stopped
+	}
+	*w.wrote = true
+}
+
+func (w *recordingWriter) WriteHeader(code int) {
+	w.sample()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	w.sample()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *recordingWriter) Flush() {
+	w.sample()
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func TestStopHandlerNotifiesOnlyAfterResponse(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	stopped, wrote, seen, stoppedAtWrite := false, false, false, false
+	s.SetOnStopped(func() { stopped = true })
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handler().ServeHTTP(&recordingWriter{ResponseWriter: w, stopped: &stopped, stoppedAtWrite: &stoppedAtWrite, wrote: &wrote, seen: &seen}, r)
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/manager/v1/stop", nil)
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("stop request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("stop status = %d, want 200", resp.StatusCode)
+	}
+	if !wrote {
+		t.Fatal("stop handler never wrote a response")
+	}
+	if seen && stoppedAtWrite {
+		t.Fatal("onStopped fired before the stop response was written/flushed")
+	}
+	if !stopped {
+		t.Fatal("onStopped not fired after stop response")
+	}
+}
+
 func TestServiceStateRequiresAuthAndIsMonotonic(t *testing.T) {
 	s := newTestService(t, testCfgModels())
 	attachFakeBackend(t, s)
@@ -714,6 +777,35 @@ func TestBuildPiArgvPreservesUserArgsAndInjectsProviderOnlyWhenAbsent(t *testing
 	}
 	if got2[indexOf(got2, "--provider")+1] != "other" {
 		t.Fatalf("user provider overwritten: %v", got2)
+	}
+}
+
+func TestVerifiedCapabilitiesCarriesThinkingAndMidConvo(t *testing.T) {
+	ready := "planner"
+	st := StateResponse{ReadyModelID: &ready, Models: []ModelState{{ID: "planner", Verified: &VerifiedMetadata{
+		ContextWindow: 65536, MaxTokens: 32768, Input: []string{"text"}, Reasoning: true,
+		ThinkingLevelMap: map[string]string{"off": "none", "low": "low", "high": "high"},
+		SupportsMidConvoSystemMessages: true, Fingerprint: "fp-1"}}}}
+	got := verifiedCapabilities(st)
+	if got == nil {
+		t.Fatal("capabilities nil")
+	}
+	if m, _ := got["thinkingLevelMap"].(map[string]string); m["high"] != "high" || m["off"] != "none" {
+		t.Fatalf("thinkingLevelMap not carried: %v", got["thinkingLevelMap"])
+	}
+	if got["supportsMidConvoSystemMessages"] != true {
+		t.Fatalf("mid-convo flag not carried: %v", got)
+	}
+	// Non-reasoning: no map emitted, flag carried verbatim.
+	st.Models[0].Verified.Reasoning = false
+	st.Models[0].Verified.ThinkingLevelMap = nil
+	st.Models[0].Verified.SupportsMidConvoSystemMessages = false
+	got = verifiedCapabilities(st)
+	if _, ok := got["thinkingLevelMap"]; ok {
+		t.Fatalf("non-reasoning map emitted: %v", got)
+	}
+	if got["supportsMidConvoSystemMessages"] != false {
+		t.Fatalf("mid-convo false not carried: %v", got)
 	}
 }
 

@@ -109,8 +109,9 @@ The companion owns a supervised llama-swap process and presents one verified Spl
    registering the provider, then launches Pi. Your own Pi arguments are preserved verbatim;
    `--provider`/`--model` are filled in only when absent. Exit status follows Pi; closing Pi never
    stops the manager.
-3. `splash-man status` reports phase and model state; `splash-man stop` performs an authenticated,
-   drain-gated shutdown of the owned process.
+3. `splash-man status` reports phase and model state. `splash-man stop` waits for the owned backend
+   to report it is idle. If it stays busy or its status cannot be verified in time, stop fails and
+   leaves the manager running.
 
 While a managed request is in flight, the extension shows the same TUI statistics as a direct
 launch. This slice serves exactly one model per conversation: there is no model switching, idle

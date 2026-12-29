@@ -567,6 +567,52 @@ func TestNativeDrainRequiresFreshStatus(t *testing.T) {
 	}
 }
 
+func rawDrainBackend(t *testing.T, runningTmpl, status string) *Backend {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			_, _ = io.WriteString(w, status)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+	running := strings.ReplaceAll(runningTmpl, "%PROXY%", upstream.URL)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/running" {
+			_, _ = io.WriteString(w, running)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(origin.Close)
+	return &Backend{origin: origin.URL, client: loopbackClient()}
+}
+
+func TestNativeDrainStateRejectsDuplicateKeys(t *testing.T) {
+	one := `{"running":[{"model":"planner","state":"ready","proxy":"%PROXY%"}]}`
+	idle := `{"active_requests":0,"transport":{"status_stale":false}}`
+	cases := map[string]struct{ running, status string }{
+		"duplicate active_requests idle-then-busy": {one, `{"active_requests":0,"active_requests":1,"transport":{"status_stale":false}}`},
+		"duplicate active_requests busy-then-idle": {one, `{"active_requests":1,"active_requests":0,"transport":{"status_stale":false}}`},
+		"duplicate status_stale fresh-then-stale":  {one, `{"active_requests":0,"transport":{"status_stale":false,"status_stale":true}}`},
+		"duplicate status_stale stale-then-fresh":  {one, `{"active_requests":0,"transport":{"status_stale":true,"status_stale":false}}`},
+		"duplicate nested unrelated":               {one, `{"active_requests":0,"transport":{"status_stale":false},"extra":{"a":1,"a":2}}`},
+		"duplicate running top-level":              {`{"running":[],"running":[{"model":"planner","state":"ready","proxy":"%PROXY%"}]}`, idle},
+		"duplicate running entry proxy":            {`{"running":[{"model":"planner","state":"ready","proxy":"","proxy":"%PROXY%"}]}`, idle},
+		"duplicate running entry model":            {`{"running":[{"model":"planner","model":"other","state":"ready","proxy":"%PROXY%"}]}`, idle},
+		"duplicate status top-level":               {one, `{"active_requests":0,"transport":{"status_stale":false},"active_requests":0}`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			b := rawDrainBackend(t, tc.running, tc.status)
+			if idle, known := b.NativeDrainState(context.Background()); known {
+				t.Fatalf("NativeDrainState() = (%v,%v), want known=false for duplicate keys", idle, known)
+			}
+		})
+	}
+}
+
 func TestWarmReadyUsesTaggedRouteAndAuth(t *testing.T) {
 	fb := newFakeBackend(t)
 	b := &Backend{origin: fb.server.URL, token: fb.token, client: loopbackClient()}

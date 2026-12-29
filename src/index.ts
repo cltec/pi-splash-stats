@@ -37,7 +37,7 @@ import {
 import { enrichPayload, isPlainObject, matchesStreamRequest } from "./transport.ts";
 import { installFetchObserver, baseUrlFromRequestUrl } from "./fetch-observer.ts";
 import { UiController } from "./ui.ts";
-import { ManagerClient, isManagedTarget, providerRegistration, readLaunchEnv, readManagerToken } from "./manager-client.ts";
+import { ManagerClient, isManagedTarget, providerRegistration, readLaunchEnv, readManagerToken, type ManagerFetch } from "./manager-client.ts";
 
 /** The foreground operation that owns the display (SPEC 9, 10.2). */
 type Phase = "chat" | "compaction" | "branch";
@@ -48,7 +48,7 @@ interface ModelLike {
   headers?: Record<string, string>;
 }
 
-export default function extension(pi: ExtensionAPI, now: () => number = () => performance.now()): void {
+export default function extension(pi: ExtensionAPI, now: () => number = () => performance.now(), options: { managerFetchImpl?: ManagerFetch } = {}): void {
   // Bar style is chosen once at load, not per request: PI_SPLASHSTATS_BAR_TYPE
   // "0" renders classic blocks, anything else (including unset) renders ribbon.
   const barType = parseBarType(process.env.PI_SPLASHSTATS_BAR_TYPE);
@@ -58,8 +58,8 @@ export default function extension(pi: ExtensionAPI, now: () => number = () => pe
   const launch = readLaunchEnv();
   const managed = process.env.SPLASH_MAN_LAUNCH !== undefined
     ? new ManagerClient(launch
-        ? { origin: launch.origin, instanceId: launch.instanceId, token: readManagerToken(), fingerprint: launch.capabilities?.fingerprint }
-        : {})
+        ? { origin: launch.origin, instanceId: launch.instanceId, token: readManagerToken(), fingerprint: launch.capabilities?.fingerprint, fetchImpl: options.managerFetchImpl }
+        : { fetchImpl: options.managerFetchImpl })
     : null;
   let disposeInferenceGuard: (() => void) | null = null;
   const installInferenceGuard = (): void => {

@@ -154,11 +154,12 @@ When Pi is launched by `splash-man pi`, the child receives `SPLASH_MAN_LAUNCH` (
 `{schema, instanceId, origin, modelId, verified}`) and `SPLASH_MAN_TOKEN`. The extension detects
 managed mode from that environment variable alone:
 
-- `src/manager-client.ts` validates the launch descriptor (schema, identity, loopback origin with an
-  explicit port) and attests against the manager: a credential-free `GET /manager/v1/hello` first,
-  instanceId matched against the launcher descriptor **before** any token use, then authenticated
-  state. Any failure (foreign instance, 401, transport error, abort, oversized body) fails closed:
-  the request passes through unchanged and is **never** routed through direct discovery.
+- `src/manager-client.ts` validates the launch descriptor and registers the model with its verified
+  capabilities and a nonsecret API-key marker. For a managed request, `src/pinned-fetch.ts` matches a
+  credential-free `/manager/v1/hello` on one direct loopback connection before sending the bearer
+  on that same connection. It does not follow redirects, use a proxy, or reconnect if the socket
+  closes. Chat and summary requests carry the verified model fingerprint; a failed connection check
+  blocks the managed request rather than falling back to direct discovery.
 - The managed provider is registered at load; a single eligibility policy (`verifyEligibility`)
   serves both the chat path (provider hooks) and the summary path (fetch observer), so managed
   attestation gates enrichment identically on both transports. Direct discovery is untouched when

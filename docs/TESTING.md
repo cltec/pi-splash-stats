@@ -84,6 +84,11 @@ the repo, explicit environment allowlist, loopback-only traffic, owned-process t
 proof-based teardown, and sanitized schema-1 evidence that is never committed. It is run explicitly,
 not by `npm test`, `npm run check`, or `npm run test:e2e`.
 
+The launch journey checks cold and concurrent public starts, managed compaction, and a clean
+stop without signaling a PID read from the descriptor. For the socket-level credential checks
+(hello mismatch, disconnect, redirect, timeout, and streaming cancellation), run
+`node --test --test-timeout=5000 e2e/managed/pinned-fetch.test.ts` separately from `npm test`.
+
 ## Live generation rate coverage
 
 `test/generation-rate.test.ts` uses explicit timestamps to cover the 500 ms floor, first-batch exclusion, pauses, reasoning/tool fragments, invalid clocks, independent approximation markers and width fallback. Wiring tests inject a monotonic clock and verify live rendering and request reset. Final authoritative throughput remains covered separately from the estimate.
