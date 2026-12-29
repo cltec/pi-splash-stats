@@ -525,17 +525,21 @@ func (b *Backend) NativeDrainState(ctx context.Context) (idle bool, known bool) 
 		if err != nil || code != 200 {
 			return false, false
 		}
-		// Typed integer decoding: a count like 1e-400 would underflow to float
-		// zero and silently read as idle, so the literal must be a non-negative
-		// integer — anything else (fraction, exponent, negative, overflow) is
-		// unknown and fails closed.
-		var body struct {
-			ActiveRequests *json.Number `json:"active_requests"`
-		}
-		if err := json.Unmarshal(data, &body); err != nil || body.ActiveRequests == nil {
+		// Typed integer decoding with UseNumber: every JSON value stays a
+		// json.Number token, so a quoted count (\"0\"), a fraction, an exponent
+		// (1e-400), a negative, or an overflow all fail the type check / integer
+		// parse below instead of coercing silently to zero.
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		var status map[string]any
+		if err := dec.Decode(&status); err != nil {
 			return false, false
 		}
-		n, err := strconv.ParseInt(body.ActiveRequests.String(), 10, 64)
+		count, ok := status["active_requests"].(json.Number)
+		if !ok {
+			return false, false
+		}
+		n, err := strconv.ParseInt(count.String(), 10, 64)
 		if err != nil || n < 0 {
 			return false, false
 		}

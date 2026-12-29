@@ -148,11 +148,81 @@ func cliStop() int {
 	return 0
 }
 
+// headlessArg reports whether the pinned Pi 1.6.0 argv selects a headless
+// operation mode (JSON/RPC protocol stream or print mode), where management
+// effects are forbidden by design: no supervisor spawn, no warm-up, no manager
+// output on stdout/Pi's stream.
+//
+// Pin note (Pi 1.6.0 argument parsing): `--mode` accepts ONLY the space form
+// with a following non-dash value of exactly text|json|rpc (case-sensitive);
+// `--mode=value` is not parsed as a mode by the pin (it becomes an
+// unrecognized argument) — both spellings are detected defensively here. Print
+// mode is `-p`/`--print`. `--mode text`, bare invocations, and everything else
+// stay on the interactive managed path.
+func headlessArg(args []string) bool {
+	for i, a := range args {
+		switch {
+		case a == "-p" || a == "--print":
+			return true
+		case a == "--mode":
+			if i+1 < len(args) {
+				if v := args[i+1]; v == "json" || v == "rpc" {
+					return true
+				}
+			}
+		case strings.HasPrefix(a, "--mode="):
+			if v := strings.TrimPrefix(a, "--mode="); v == "json" || v == "rpc" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// runPi launches Pi with the given argv/env and follows its exit status and
+// terminal signals. Shared by the managed and headless pass-through paths; the
+// shared manager is never signalled here.
+func runPi(piBin string, argv []string, env []string) int {
+	cmd := newCmd(piBin, argv...)
+	cmd.Env = env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "splash-man: cannot launch %q from PATH: %v\n", piBin, err)
+		return 1
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		for sig := range sigCh {
+			_ = cmd.Process.Signal(sig)
+		}
+	}()
+	waitErr := cmd.Wait()
+	signal.Stop(sigCh)
+	return exitStatusOf(waitErr)
+}
+
+// piBin resolves the Pi binary: the SPLASH_MAN_PI_BIN override when set,
+// otherwise "pi" from PATH.
+func piBin() string {
+	if p := os.Getenv("SPLASH_MAN_PI_BIN"); p != "" {
+		return p
+	}
+	return "pi"
+}
+
 // cliPi launches Pi against the managed model. User arguments are preserved
 // verbatim as separate argv elements; provider/model are injected only when
 // absent. Pi's exit status and signals are followed without signalling the
-// shared manager.
+// shared manager. Headless invocations (JSON/RPC/print) pass through with no
+// management effects at all.
 func cliPi(userArgs []string) int {
+	if headlessArg(userArgs) {
+		// Headless pass-through: exact user argv, allowlisted Pi env, no
+		// descriptor read, no spawn, no warm, no manager output. Headless may
+		// use the user's own provisioned Pi config via HOME.
+		return runPi(piBin(), userArgs, baseChildEnv())
+	}
 	if liveManager() == nil {
 		if code := cliStart(); code != 0 {
 			return code
@@ -200,33 +270,11 @@ func cliPi(userArgs []string) int {
 	if st.ReadyModelID != nil && *st.ReadyModelID != "" {
 		modelID = *st.ReadyModelID
 	}
-	piBin := "pi"
-	if p := os.Getenv("SPLASH_MAN_PI_BIN"); p != "" {
-		piBin = p
-	}
 	argv := BuildPiArgv(userArgs, "splash-manager", modelID)
 	env := LaunchEnv(Descriptor{Schema: DescriptorSchema, InstanceID: d.InstanceID,
 		Origin: d.Origin, Token: d.Token}, modelID, true, baseChildEnv(),
 		verifiedCapabilities(st))
-	cmd := newCmd(piBin, argv...)
-	cmd.Env = env
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "splash-man: cannot launch %q from PATH: %v\n", piBin, err)
-		return 1
-	}
-	// Follow terminal signals by forwarding them to Pi only; the shared
-	// manager keeps running when Pi exits.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		for sig := range sigCh {
-			_ = cmd.Process.Signal(sig)
-		}
-	}()
-	waitErr := cmd.Wait()
-	signal.Stop(sigCh)
-	return exitStatusOf(waitErr)
+	return runPi(piBin(), argv, env)
 }
 
 func exitStatusOf(err error) int {

@@ -1,7 +1,9 @@
 package manager
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // captureCLI runs the public CLI in-process and captures stdout+stderr. Every
@@ -226,5 +229,141 @@ func TestCLIPiWaitPathRejectsDifferentConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("pi launched despite a config mismatch on the wait path")
+	}
+}
+
+// headlessStub installs an owned stub Pi binary that records its argv and
+// environment, and blocks the detached-spawn seam so a detection failure fails
+// loudly in-test instead of leaking a real daemon.
+func headlessStub(t *testing.T) (argvFile, envFile string) {
+	t.Helper()
+	base := t.TempDir()
+	argvFile = filepath.Join(base, "argv")
+	envFile = filepath.Join(base, "env")
+	stub := filepath.Join(base, "stub-pi")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\nenv | sort > '%s'\nexit 7\n", argvFile, envFile)
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPLASH_MAN_PI_BIN", stub)
+	spawnManagerFn = func() error { return errors.New("test seam: spawn blocked") }
+	t.Cleanup(func() { spawnManagerFn = nil })
+	return argvFile, envFile
+}
+
+// TestHeadlessArgDetection pins the headless detection against the Pi 1.6.0
+// parsing: `--mode <value>` (space form; values text|json|rpc, case-sensitive)
+// and print mode via `-p`/`--print`. The equals spelling is defended even
+// though the pin does not parse it as a mode.
+func TestHeadlessArgDetection(t *testing.T) {
+	headless := [][]string{
+		{"--mode", "json"}, {"--mode", "rpc"},
+		{"--mode=json"}, {"--mode=rpc"},
+		{"-p"}, {"--print"},
+		{"-p", "hello prompt"},
+		{"--mode", "json", "--session", "abc"},
+	}
+	for _, args := range headless {
+		if !headlessArg(args) {
+			t.Fatalf("headlessArg(%q) = false, want true", args)
+		}
+	}
+	managed := [][]string{
+		nil,
+		{},
+		{"--session", "abc"},
+		{"--mode", "text"},
+		{"--mode=text"},
+		{"--mode"},
+		{"--mode", "JSON"},
+	}
+	for _, args := range managed {
+		if headlessArg(args) {
+			t.Fatalf("headlessArg(%q) = true, want false (interactive/managed path)", args)
+		}
+	}
+}
+
+// TestCLIPiHeadlessPassThroughNoManagement proves every headless form passes
+// the exact user argv through with allowlisted env, follows the exit status,
+// and produces no manager output, spawn, or warm side effects.
+func TestCLIPiHeadlessPassThroughNoManagement(t *testing.T) {
+	forms := [][]string{
+		{"--mode", "json"}, {"--mode", "rpc"},
+		{"--mode=json"}, {"--mode=rpc"},
+		{"-p"}, {"--print"},
+	}
+	for _, form := range forms {
+		t.Run(strings.Join(form, " "), func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			argvFile, envFile := headlessStub(t)
+			code, out := captureCLI(t, append([]string{"pi"}, form...)...)
+			if code != 7 {
+				t.Fatalf("headless %q: exit status not followed: rc=%d out=%q", form, code, out)
+			}
+			data, err := os.ReadFile(argvFile)
+			if err != nil {
+				t.Fatalf("headless %q: stub never ran: %v (out=%q)", form, err, out)
+			}
+			if want := strings.Join(form, "\n") + "\n"; string(data) != want {
+				t.Fatalf("headless %q: argv not verbatim: got %q want %q", form, data, want)
+			}
+			envData, err := os.ReadFile(envFile)
+			if err != nil {
+				t.Fatalf("headless %q: env not recorded: %v", form, err)
+			}
+			if strings.Contains(string(envData), "SPLASH_MAN_") {
+				t.Fatalf("headless %q: manager env leaked to Pi:\n%s", form, envData)
+			}
+			low := strings.ToLower(out)
+			if strings.Contains(low, "manager") || strings.Contains(out, "phase:") || strings.Contains(low, "reusing") {
+				t.Fatalf("headless %q: manager output on the stream: %q", form, out)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "splash", DescriptorFileName)); err == nil {
+				t.Fatalf("headless %q: supervisor spawned a descriptor", form)
+			}
+		})
+	}
+}
+
+// TestCLIPiHeadlessDoesNotWarmExistingManager proves headless pass-through
+// never touches a live manager: no tagged warm route, no banner, status
+// followed.
+func TestCLIPiHeadlessDoesNotWarmExistingManager(t *testing.T) {
+	s := newTestService(t, testCfgModels())
+	fb := attachFakeBackend(t, s)
+	s.Dir = t.TempDir()
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+	})
+	home := t.TempDir()
+	dir := filepath.Join(home, ".pi", "agent", "splash")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := PublishDescriptor(dir, Descriptor{
+		Schema: DescriptorSchema, InstanceID: s.InstanceID(), Origin: s.Origin(),
+		Token: s.Token(), PID: os.Getpid(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	headlessStub(t)
+	code, out := captureCLI(t, "pi", "--mode", "json")
+	if code != 7 {
+		t.Fatalf("headless with live manager: exit status not followed: rc=%d out=%q", code, out)
+	}
+	if n := fb.authedCount("/upstream/planner/ready"); n != 0 {
+		t.Fatalf("headless invocation warmed the manager (%d tagged hits)", n)
+	}
+	low := strings.ToLower(out)
+	if strings.Contains(low, "manager") || strings.Contains(out, "phase:") || strings.Contains(low, "reusing") {
+		t.Fatalf("manager output on headless stream: %q", out)
 	}
 }

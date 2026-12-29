@@ -778,6 +778,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	// The drain context derives from the CALLER's context with the full drain
 	// deadline: caller cancellation and bound expiry share one fail-closed
 	// outcome (decline + reopen admission), never an unintended forced stop.
+	// A monotonic wall-clock check guards acceptance even before the context
+	// timer is scheduled to fire.
+	deadline := time.Now().Add(s.DrainTimeout)
 	drainCtx, cancelDrain := context.WithTimeout(ctx, s.DrainTimeout)
 	defer cancelDrain()
 	for {
@@ -790,11 +793,12 @@ func (s *Service) Shutdown(ctx context.Context) error {
 				nativeIdle = true
 			}
 		}
-		// Honor idle only while the drain context is live and inside the bound.
-		if inFlight == 0 && nativeIdle && drainCtx.Err() == nil {
+		// Honor idle only while the drain context is live AND inside the monotonic
+		// deadline; anything else declines at the bound (admission reopens).
+		if inFlight == 0 && nativeIdle && drainCtx.Err() == nil && time.Now().Before(deadline) {
 			break
 		}
-		if drainCtx.Err() != nil {
+		if drainCtx.Err() != nil || !time.Now().Before(deadline) {
 			s.mu.Lock()
 			s.draining = false
 			s.revision++
